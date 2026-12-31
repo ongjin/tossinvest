@@ -12,7 +12,7 @@
 ## 단계
 
 1. 버전을 올린다. 패키지마다 세 곳이다: `pyproject.toml` 의 `version`, `src/<모듈>/__init__.py` 의 `__version__`, 스모크 테스트의 기대값(SDK 는 `tests/test_smoke.py`, MCP 는 `tests/test_mcp_smoke.py`).
-2. MCP 가 SDK 의 새 기능을 쓰면 `pytossinvest-mcp/pyproject.toml` 의 `pytossinvest-sdk>=` 하한을 그 SDK 버전으로 올린다.
+2. MCP가 SDK의 새 기능이나 오류 처리에 의존하면 `pytossinvest-mcp/pyproject.toml`의 `pytossinvest-sdk>=` 하한을 함께 올린다. MCP 0.0.5는 주문 응답의 ID 검증 때문에 SDK 0.0.6 이상이 필요하다.
 3. 락파일을 맞춘다.
 
    ```bash
@@ -30,7 +30,7 @@
    ```
 
 5. 커밋하고 `main` 에 머지·푸시한다.
-6. 태그를 만들어 푸시한다. 두 패키지를 같이 낼 때는 SDK 태그를 먼저 푸시한다. MCP 가 그 SDK 버전을 요구할 수 있다.
+6. 태그를 만들어 푸시한다. 두 패키지를 같이 낼 때는 SDK 태그를 먼저 푸시한다. SDK 릴리스가 성공하고 PyPI에서 해당 버전을 설치할 수 있는지 확인한 뒤 MCP 태그를 푸시한다.
 
    ```bash
    git tag <배포 이름>-v<버전>
@@ -40,7 +40,7 @@
    git push origin <배포 이름>-v<버전>
    ```
 
-7. 서버에 올린다. `deploy/pypi/requirements.in` 의 버전을 방금 낸 버전으로 바꾸고 [deploy.md](deploy.md) 의 '새 버전 배포'를 따른다. 잠금 파일은 패키지가 PyPI 에 올라간 뒤에만 만들 수 있다(해시가 필요하다).
+7. 서버에 올린다. `deploy/pypi/requirements.in` 의 버전을 방금 낸 버전으로 바꾸고 [deploy.md](deploy.md) 의 '새 버전 배포'를 따른다. 잠금 파일은 패키지가 PyPI 에 올라간 뒤에만 만들 수 있다(해시가 필요하다). `deploy/pypi-compose.example.yml`과 배포 위키의 예시 이미지 태그도 같은 버전으로 맞춘다.
 
 ## 검증
 
