@@ -130,3 +130,33 @@ def test_memory_store_hands_out_snapshots():
     assert stored.cash["KRW"] == Decimal("800")
     assert stored.positions["005930"].quantity == Decimal("2")
     assert len(stored.orders) == 1
+
+
+@pytest.mark.parametrize("quantity,price", [("0", "100"), ("-2", "100"), ("1", "-2"), ("1", "0")])
+def test_invalid_fills_leave_cash_and_positions_untouched(quantity, price):
+    broker = _broker("500")
+    with pytest.raises(PaperError):
+        broker.place(symbol="005930", side="BUY", order_type="LIMIT", quantity=quantity,
+                     fill_price=price, currency="KRW")
+    assert broker.buying_power("KRW") == Decimal("500")
+    assert not broker.list_orders()
+
+
+def test_orders_cannot_be_mutated_through_a_snapshot():
+    from dataclasses import FrozenInstanceError
+    broker = _broker("500")
+    order = broker.place(symbol="005930", side="BUY", order_type="LIMIT", quantity="1",
+                         fill_price="100", currency="KRW", client_order_id="id")
+    with pytest.raises(FrozenInstanceError):
+        order.quantity = Decimal("900")
+    assert broker.get_order(order.order_id).quantity == Decimal("1")
+
+
+def test_cannot_average_positions_in_different_currencies():
+    b = PaperBroker(MemoryPaperStore(starting_cash={"KRW": "10000", "USD": "700"}))
+    buy = dict(symbol="AAPL", side="BUY", order_type="LIMIT", quantity="1", fill_price="100")
+    b.place(**buy, currency="USD")
+    with pytest.raises(PaperError):
+        b.place(**buy, currency="KRW")
+    assert b.holdings()["cash"] == {"KRW": "10000", "USD": "600"}
+    assert b.sellable_quantity("AAPL") == 1

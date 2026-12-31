@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from typing import Callable
@@ -31,6 +32,15 @@ class TokenBucket:
             self.capacity, self._tokens + elapsed * self.refill_per_sec
         )
 
+    def sync(self, limit: float, remaining: float, period: float) -> None:
+        # The remaining count is current at response time. Settle elapsed time
+        # first, or the next caller credits the HTTP round trip a second time.
+        self._refill()
+        self.capacity = limit
+        if period > 0:
+            self.refill_per_sec = 1.0 / period
+        self._tokens = min(self._tokens, remaining, limit)
+
     def try_acquire(self, n: float = 1.0) -> bool:
         self._refill()
         if self._tokens >= n:
@@ -42,7 +52,9 @@ class TokenBucket:
         self._refill()
         if self._tokens >= n:
             return 0.0
-        return (n - self._tokens) / self.refill_per_sec
+        # A fractional refill can fall a rounding step short. A smaller sleep
+        # than the clock can represent would leave this loop on the same tick.
+        return max((n - self._tokens) / self.refill_per_sec, math.ulp(self._last))
 
 
 def effective_rate(group: str, base_rate: float, now_kst: datetime) -> float:
@@ -65,5 +77,8 @@ def backoff_wait(
     if retry_after is not None and retry_after > 0:
         wait = retry_after
     else:
-        wait = base * (2 ** attempt) * rng()
+        try:
+            wait = math.ldexp(base * rng(), attempt)
+        except OverflowError:
+            return cap
     return min(wait, cap)

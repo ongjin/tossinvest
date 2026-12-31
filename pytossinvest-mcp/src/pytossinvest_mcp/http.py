@@ -7,6 +7,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .config import valid_bearer
+
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Reject any request without a valid `Authorization: Bearer <token>` header.
@@ -16,15 +18,18 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     """
 
     def __init__(self, app, *, token: str) -> None:
+        if not valid_bearer(token):
+            raise ValueError("a non-empty ASCII bearer token without spaces is required")
         super().__init__(app)
         self._token = token.encode("utf-8")
 
     async def dispatch(self, request: Request, call_next):
-        header = request.headers.get("authorization", "")
-        scheme, _, presented = header.partition(" ")
+        headers = request.headers.getlist("authorization")
+        scheme, _, presented = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
         # compare bytes: compare_digest raises TypeError on non-ASCII str (a 500, not a 401)
         if scheme.lower() != "bearer" or not hmac.compare_digest(presented.encode("utf-8"), self._token):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return JSONResponse({"error": "unauthorized"}, status_code=401,
+                                headers={"WWW-Authenticate": "Bearer"})
         return await call_next(request)
 
 

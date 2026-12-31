@@ -36,9 +36,9 @@
 
 ### 3. 가드레일 — paper·live 모두 적용
 
-주문당/일일 누적 금액 상한(**통화별** — KRW/USD 분리) · 종목 allow/deny · **고액 확인 필수**(KRW 1억 / USD $100k↑) · **하드 실링 즉시 거부**(KRW 30억 / USD $3M↑) · 장운영시간(live 전용).
+주문당/일일 누적 금액 상한(**통화별** — KRW/USD 분리) · 종목 allow/deny · **고액 확인 필수**(KRW 1억 / USD $100k↑) · **절대 상한 도달 시 거부**(KRW 30억 / USD $3M↑) · 장운영시간(live 전용).
 
-> **불변식:** 체결·정정 경로(`paper.place` / `client.place_order` / `client.modify_order`)는 **반드시** `check_guardrails` 를 통과합니다. 토큰은 `preview_order`·`preview_modify` 에서 가드레일 통과 *후에만* 발급됩니다. 우회 경로가 없습니다.
+> **불변식:** 체결·정정 경로(`paper.place` / `client.place_order` / `client.modify_order`)는 **반드시** `check_guardrails` 를 통과합니다. 일반·조건 주문과 정정 모두 미리보기에서 가드레일 통과 후에만 토큰을 발급합니다. 우회 경로가 없습니다.
 
 ---
 
@@ -99,7 +99,7 @@ docker compose up --build
 ### 필수 사항
 
 - **`TOSSINVEST_AUTH_TOKEN` 필수** — 이 값 없이는 http 모드로 서버가 부팅을 거부합니다. `.env.example` 을 `.env` 로 복사하고 충분히 긴 랜덤 값으로 설정하세요. **실제 `.env` 는 절대 커밋하지 마세요.**
-- **MCP 엔드포인트**: `http://<host>:8000/mcp`
+- **MCP 엔드포인트**는 기본 `http://127.0.0.1:8000/mcp`입니다. 소스 Compose에서 호스트 바인딩을 바꾸려면 `TOSSINVEST_PUBLISH_HOST`를 지정하세요. 원격 접속에는 TLS 프록시를 권장합니다.
 - **인증**: 모든 MCP 클라이언트 요청에 `Authorization: Bearer <token>` 헤더 필요. 헤더가 없거나 토큰이 틀리면 `401` 으로 거부합니다.
 
 ### 설정 변수 (HTTP 관련)
@@ -109,7 +109,7 @@ docker compose up --build
 | `TRANSPORT` | `stdio` | `stdio` · `http` |
 | `HTTP_HOST` | `127.0.0.1` | 바인드 주소 (컨테이너 내부에선 `0.0.0.0`) |
 | `HTTP_PORT` | `8000` | 리슨 포트 |
-| `AUTH_TOKEN` | — | Bearer 토큰. **http 모드에서 필수** |
+| `AUTH_TOKEN` | 없음 | HTTP 필수. 공백 없는 출력 가능한 ASCII 문자열을 사용하세요. 중복 Authorization 헤더도 401로 거절합니다. |
 | `STATE_BACKEND` | `memory` | `memory` · `redis` (http 모드에선 `redis` 권장) |
 | `REDIS_URL` | — | `redis://...` (STATE_BACKEND=redis 시 필요). 같은 redis 를 쓰는 인스턴스끼리는 토스 액세스 토큰도 공유합니다(client secret 으로 암호화해 저장) |
 | `HTTP_ALLOWED_HOSTS` | `[]` | JSON 리스트. 선택적 Host 핀닝(심화 방어). 비면 DNS-rebinding 보호 off(인증은 bearer). 예 `["mcp.example.com","mcp.example.com:*"]` |
@@ -129,16 +129,16 @@ docker compose up --build
 | `CLIENT_ID` / `CLIENT_SECRET` | — | 토스 Open API 자격증명 |
 | `BASE_URL` | `https://openapi.tossinvest.com` | API 엔드포인트 |
 | `ACCOUNT_SEQ` | (없음) | 계좌가 둘 이상일 때 조회·주문에 쓸 계좌. `get_accounts` 가 보여 주는 `accountSeq` 값. 비워 두면 첫 계좌 |
-| `MAX_ORDER_AMOUNT` | `1000000` | 주문당 상한 (**KRW 심볼**, 숫자 코드) |
+| `MAX_ORDER_AMOUNT` | `1000000` | 원화 주문당 상한 |
 | `DAILY_ORDER_LIMIT` | `5000000` | 일일 누적 상한 (**KRW 심볼**) |
-| `MAX_ORDER_AMOUNT_USD` | `1000` | 주문당 상한 (**USD 심볼**, 영문 티커) |
+| `MAX_ORDER_AMOUNT_USD` | `1000` | 달러 주문당 상한 |
 | `DAILY_ORDER_LIMIT_USD` | `5000` | 일일 누적 상한 (**USD 심볼**) |
 | `ALLOW_SYMBOLS` | `[]` | JSON 리스트. 비면 전체 허용. 예 `["005930"]` |
 | `DENY_SYMBOLS` | `[]` | JSON 리스트. allow 보다 먼저 검사 |
 | `ENFORCE_MARKET_HOURS` | `1` | **live 전용** 장운영시간 게이트 |
 | `LIVE_CONFIRM_MIN_DELAY_SEC` | `0` | **live 전용** preview→실행 최소 간격(초). `0`=off. 자동승인 클라이언트 방어로 `5` 권장 |
 | `PAPER_STARTING_CASH` | `{"KRW":"10000000"}` | paper 시작 현금 (**통화별 JSON dict**). 예 `{"KRW":"10000000","USD":"7000"}`. 스칼라(`10000000`)는 `{"KRW": …}` 로 래핑 |
-| `CONFIRMATION_TTL_SEC` | `120` | preview→place 토큰 유효시간(초). 최대 `300`(토스의 `clientOrderId` 멱등 유효시간 10분의 절반) |
+| `CONFIRMATION_TTL_SEC` | `120` | 확인 토큰 유효시간은 1~300초입니다. live에서는 최소 확인 지연보다 길어야 합니다. |
 | `AUDIT_LOG_PATH` | `pytossinvest-mcp-audit.log` | 감사 로그(JSONL) 경로 |
 
 > 돈 관련 필드(`MAX_ORDER_AMOUNT`·`DAILY_ORDER_LIMIT`·`MAX_ORDER_AMOUNT_USD`·`DAILY_ORDER_LIMIT_USD`)는 float 으로 주면 `TypeError` — 문자열/정수만(JSON/Decimal 안전). `PAPER_STARTING_CASH` 는 **통화별 JSON dict** 문자열(`{"KRW":"10000000","USD":"7000"}`) 또는 스칼라 정수/문자열(`10000000`, `{"KRW": …}` 로 자동 래핑). float·bool 은 거부.
@@ -181,7 +181,7 @@ docker compose up --build
 | `preview_order` | `(symbol, side, order_type, quantity=None, price=None, order_amount=None, time_in_force='DAY', confirm_high_value_order=False)` | **STEP 1/2.** 가드레일 검사 + 비용 추정 → `confirmationToken`. 주문 안 함 |
 | `place_order` | `(confirmation_token)` | **STEP 2/2.** 토큰으로 체결. consume 직후·실행 전 일일 한도 재검사. 멱등(실패하면 같은 토큰 재시도 가능) |
 | `preview_modify` | `(order_id, order_type, price=None, quantity=None, confirm_high_value_order=False)` | **정정 STEP 1/2** (**live 전용**). 원주문 조회 → 정정 후 notional 로 가드레일 검사 → `confirmationToken`. 정정 안 함 |
-| `modify_order` | `(confirmation_token)` | **정정 STEP 2/2** (**live 전용**). 토큰으로 정정 실행, 새 orderId 반환. 멱등 |
+| `modify_order` | `(confirmation_token)` | **정정 2단계**. 새 주문 ID가 반환됩니다. 정정에는 브로커 멱등 키가 없으므로 타임아웃 후 주문 상태를 먼저 확인하세요. |
 | `cancel_order` | `(order_id)` | 취소 (**live 전용**, 새 orderId 반환). 종목 거부·허용 목록 적용. 취소 전 원주문 상태를 감사 로그에 기록 |
 | `preview_conditional_order` | `(symbol, type, quantity, order_type, expire_date, first_side, first_trigger_price, first_order_price=None, second_side=None, second_trigger_price=None, second_order_price=None, confirm_high_value_order=False)` | **조건주문 STEP 1/2** (**live 전용**). `type`=SINGLE/OCO/OTO. 가드레일 검사 후 토큰 발급 → `place_order` 로 등록. 금액은 SINGLE 한 조건·OCO 큰 쪽·OTO 합, **등록일 한도에서 전액 차감** |
 | `preview_conditional_modify` | `(conditional_order_id, <위와 같음, symbol 없음>)` | **조건주문 정정 STEP 1/2** (**live 전용**). 전체 재설정 → `modify_order` 로 실행, 새 id 반환. 한도는 증감분만 |
@@ -198,18 +198,24 @@ place_order(confirmation_token) ────────────┘
    │  토큰 실행권 확보  ← 같은 토큰의 호출이 겹치면 confirmation-in-progress 로 거부
    │  consume(token)   ← 존재·만료 검증 (pop 안 함)
    │  가드레일 검사 → 일일 한도 예약 → 감사로그에 reserved 기록
-   │  실행 (paper 체결 / 실주문)
+   │  확인 토큰 만료 재검사 후 실행 (paper 체결 / 실주문)
    │  성공 시 commit → 토큰 소비
    └─ 실패 시 토큰 유지. 첫 시도의 확정 거절만 예약 해제
 ```
 
-**멱등성의 핵심**: 토큰은 **성공했을 때만** 소비됩니다. 그래서 `place_order` 가 도중에 실패하면 토큰이 살아있어 **같은 `clientOrderId` 로 안전하게 재시도** — 두 번 체결되지 않습니다. 성공하면 토큰이 사라져 2차 발사도 불가능합니다.
+**신규 주문 재시도**에는 같은 토큰을 써야 같은 `clientOrderId`가 전달됩니다. 성공하면 토큰을 소비합니다. 체결 결과를 확인하지 못한 상태에서 새로 미리보기를 하면 별도 주문이 될 수 있습니다.
+
+응답이 끊긴 뒤 `invalid-confirmation`이 나오면 이전 요청이 성공해 토큰이 이미 소진됐을 수 있습니다. 주문 ID가 빠진 응답도 접수 여부를 알 수 없습니다. 새 미리보기를 만들기 전에 `list_orders` 또는 `list_conditional_orders`에서 확인하세요.
+
+**시장가 수량 주문**은 확인 시 다시 시세를 조회해 한도를 검사합니다. 예를 들어 미리보기 때 한 주에 7만 원이었더라도 실행 시 8만 원이면 8만 원을 예약합니다. 실제 체결가는 달라질 수 있습니다. 결과가 불명확한 시도의 예약보다 새 추정액이 높으면 `market-price-changed`로 중단합니다. 먼저 주문 목록을 확인하세요.
+
+**정정**에서 미국 주식은 가격만 바꿀 수 있습니다. 수량은 생략하세요. 기존 수량은 한도 계산에 사용합니다. 국내 주식의 시장가 정정은 기존 지정가를 보내지 않습니다.
 
 **실패했을 때 일일 한도 예약**은 체결이 확실히 안 된 경우에만 풀립니다(paper 의 실패, live 첫 시도의 4xx 거부). 타임아웃·5xx·`409 request-in-progress` 처럼 결과를 모르면 예약을 남겨 두고, 그 뒤의 재시도가 거부돼도 풀지 않습니다. 재시도가 성공하면 한 번만 셉니다. 정정은 늘어난 금액만 한도에 더합니다. 주문을 줄이거나 취소해도 그날 한도는 돌려받지 않습니다.
 
-같은 토큰의 재시도는 preview 후 **9분 30초 안에만 전송**됩니다. 토스가 `clientOrderId` 를 10분만 기억하므로, 레이트리밋 대기로 그보다 늦어진 재전송은 새 주문이 되기 때문입니다. 시한을 넘기면 보내지 않고 `send-deadline-exceeded` 로 끝나며, 다시 주문하기 전에 주문 목록을 확인하라고 안내합니다.
+신규 주문의 같은 토큰 재시도는 preview 후 **9분 30초 안에만 전송**됩니다. 토스가 `clientOrderId` 를 10분만 기억하므로, 레이트리밋 대기로 그보다 늦어진 재전송은 새 주문이 되기 때문입니다. 시한을 넘기면 보내지 않고 `send-deadline-exceeded` 로 끝나며, 다시 주문하기 전에 주문 목록을 확인하라고 안내합니다.
 
-MCP 클라이언트가 툴을 **병렬로 호출해도** 한도 계산은 원자적입니다(예약은 락 아래에서, 토큰당 실행은 한 번에 하나).
+같은 토큰으로 두 요청을 동시에 보내면 하나만 실행됩니다. 일일 한도 예약과 모의 체결은 메모리에서는 락으로, Redis에서는 `WATCH/MULTI` 트랜잭션으로 보호합니다.
 
 예약은 주문을 보내기 **전에** 감사로그에 먼저 남깁니다. 그래서 결과를 받지 못했거나 서버가 호출 도중 죽은 주문도 재시작 뒤 한도에 그대로 잡힙니다. 반대로 주문이 나간 뒤 기록에 실패하면 오류로 끝내지 않고 결과에 `warning` 을 붙여 돌려줍니다(오류로 보이면 같은 주문을 한 번 더 내게 되므로).
 
@@ -227,7 +233,7 @@ MCP 클라이언트가 툴을 **병렬로 호출해도** 한도 계산은 원자
 
 1. **deny 심볼** → `symbol-denied`
 2. **allow 심볼**(allow 리스트가 있는데 없으면) → `symbol-not-allowed`
-3. **하드 실링 초과** → `max-order-exceeded` *(무조건 거부 — KRW `> 30억` / USD `> $3M`)*
+3. **절대 상한 이상**이면 확인 여부와 무관하게 `max-order-exceeded`로 거절합니다. 원화 30억 원, 달러 300만 달러가 기준입니다.
 4. **고액 + 미확인** → `confirm-high-value-required` *(KRW `>= 1억` / USD `>= $100k`, `confirm_high_value_order=true` 필요)*
 5. **주문당 상한 초과** → `order-amount-cap` *(통화별: `MAX_ORDER_AMOUNT` / `MAX_ORDER_AMOUNT_USD`)*
 6. **일일 누적 상한 초과** → `daily-limit` *(통화별 버킷: `DAILY_ORDER_LIMIT` / `DAILY_ORDER_LIMIT_USD`)*
@@ -235,7 +241,7 @@ MCP 클라이언트가 툴을 **병렬로 호출해도** 한도 계산은 원자
 
 > **심볼 정규화**: deny/allow 비교 전 심볼을 **NFKC 정규화 + 공백·제어문자 제거 + 대문자화**합니다 — `Ａ Ａ Ｐ Ｌ` 같은 전각/구분자 트릭으로 deny 리스트를 빠져나가지 못하게.
 
-> notional 은 **주문 통화별**로 비교합니다 — 심볼이 영문이면 USD, 숫자면 KRW 의 상한·임계·일일 버킷을 씁니다(FX 환산 안 함). 일일 누적은 KST 날짜로 리셋되고, **서버 재시작 시 오늘자 감사 로그(JSONL)를 replay 해 통화별로 복원**됩니다(재시작으로 한도가 0 으로 풀리는 구멍 차단).
+> 주문 한도는 시세 통화를 우선 적용하고 원화와 달러를 별도로 셉니다. 시세 통화가 없으면 숫자로 시작하는 종목은 KRW, 나머지는 USD로 봅니다. 일일 누계는 한국 날짜 기준입니다.
 
 ---
 
@@ -244,8 +250,9 @@ MCP 클라이언트가 툴을 **병렬로 호출해도** 한도 계산은 원자
 - **paper 현금은 통화별 버킷(KRW/USD 분리, FX 환산 없음)** — `place` 는 `spec.currency` 로 해당 버킷만 차감/입금합니다. 없는 통화로 BUY 시 `PaperError`. `PAPER_STARTING_CASH` 는 통화별 JSON dict(`{"KRW":"10000000","USD":"7000"}`)로 각 버킷을 초기화하며, 스칼라(`10000000`)는 KRW 버킷으로 자동 래핑됩니다. `get_holdings`(paper)의 `cash`·`realizedPnl` 은 `{"KRW": "...", "USD": "..."}` 형태의 통화별 dict 로 반환됩니다.
 - **paper modify/cancel 은 live 전용** — paper 는 즉시체결 모델이라 정정/취소할 미체결 주문이 없습니다. paper 에선 `preview_modify`·`cancel_order` 가 `PaperError` 로 명확히 거부(실제 `409 already-filled` 미러링).
 - **paper MARKET 무가격 체결 금지** — 체결 시점에 참조가(ref price)가 비면 가격 0 으로 조용히 체결되던 버그를 막았습니다. ref price 없으면 `PaperError`(토큰 살려둠 → 재시도 가능). US 금액주문은 `qty = order_amount / fill_price`(Decimal 나눗셈).
-- **장운영시간 US 자정넘김** — 미국장을 KST 로 표기하면 23:30→06:00 처럼 자정을 넘깁니다. `start > end` 면 wrap 윈도우(`now >= start or now < end`)로 처리. 깨진 시간 문자열은 "닫힘"으로 안전 처리. 주문 통화가 USD면 미국, KRW면 한국 캘린더를 조회합니다.
-- **감사 로그** — 모든 write 결정(`previewed`/`placed`/`modify_previewed`/`modified`/`canceled`/`error`)을 `AUDIT_LOG_PATH` 에 **JSONL(append-only)** 로 기록합니다(UTC 타임스탬프). 신뢰·디버그·기록 용도. `placed`·`modified` 레코드엔 `notional`·`currency` 가 들어가 **재시작 시 일일 누적 복원(replay)** 에 쓰이고(`modified` 는 delta 기록), `modify_previewed`·`canceled` 엔 **정정/취소 전 원주문 상태**가 남습니다.
+- **정규장**은 일반 live 주문·정정의 미리보기와 확인 시점에 모두 확인합니다. 미국은 한국 시각으로 자정이 지난 뒤에도 전 영업일 정규장이 열려 있을 수 있어 날짜와 시간대를 함께 비교합니다.
+- **감사로그**에는 확인 토큰을 기록하지 않습니다. 메모리 모드는 소유자만 읽고 쓸 수 있는 JSONL 파일을 만들며, 재시작할 때 예약일 기준으로 오늘의 미해제 예약과 체결을 복원합니다. 파일을 삭제하면 누계가 복원되지 않습니다. Redis 모드는 감사 스트림과 별개로 일일 카운터를 유지합니다.
+- **Redis 버전 전환** 시 기존 확인 토큰은 만료 처리됩니다. 진행하던 주문의 상태를 먼저 확인하세요. 새 토큰을 공유하려면 모드·API 주소·클라이언트 ID·계좌 설정이 일치해야 합니다. 계좌별로 Redis DB를 분리하세요. 같은 Redis를 쓰는 서버는 함께 교체해야 합니다. 모의 잔고의 기존 JSON은 첫 신규 체결 때 Redis 해시로 변환됩니다. 구버전으로 돌아가려면 먼저 [JSON 복구 절차](https://github.com/ongjin/tossinvest/blob/main/docs/wiki/deploy.md#redis-모의-거래-저장-형식)를 따르세요.
 
 ---
 

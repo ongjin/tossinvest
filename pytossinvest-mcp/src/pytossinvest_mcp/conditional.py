@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 
 from pytossinvest.money import to_decimal
 
+from .amounts import add, product
 from .paper import PaperError
 from .safety import CONDITIONAL_KIND, GuardrailError, _is_positive_number
 
@@ -38,7 +39,8 @@ def build_request(*, type: str, quantity: str, order_type: str, expire_date: str
             raise GuardrailError("invalid-order-value", f"{label} must be a positive number, got {val!r}")
 
     try:
-        date.fromisoformat(expire_date)
+        if date.fromisoformat(expire_date).isoformat() != expire_date:
+            raise ValueError
     except ValueError:
         raise GuardrailError("invalid-order-params",
                              f"expire_date must be YYYY-MM-DD, got {expire_date!r}") from None
@@ -74,10 +76,10 @@ def group_notional(group_type: str, quantity: str, order_type: str,
     prices = [_leg_price(order_type, leg) for leg in legs]
     if any(p is None for p in prices):
         return None
-    amounts = [to_decimal(quantity) * p for p in prices]
+    amounts = [product(p, quantity) for p in prices]
     if group_type == OCO:
         return max(amounts)
-    return sum(amounts, Decimal("0"))
+    return amounts[0] if second is None else add(*amounts)
 
 
 def request_notional(request: dict) -> Decimal:
@@ -89,6 +91,10 @@ def detail_notional(detail: dict) -> Decimal | None:
     """Notional of an existing conditional order in the API's detail shape. None when it cannot
     be priced, including an unexpected shape: the caller then counts the full new notional."""
     try:
+        if detail["type"] not in (SINGLE, OCO, "OTO") or detail["orderType"] not in (LIMIT, "MARKET"):
+            return None
+        if (detail["type"] == SINGLE) != (detail.get("second") is None):
+            return None
         return group_notional(detail["type"], detail["quantity"], detail["orderType"],
                               detail["first"], detail.get("second"))
     except (KeyError, TypeError, AttributeError, InvalidOperation):
@@ -96,13 +102,9 @@ def detail_notional(detail: dict) -> Decimal | None:
 
 
 def _require_live(app) -> None:
+    app.require_write()
     if app.use_paper:
         raise PaperError("paper mode has no conditional orders; they are live-only")
-
-
-def _audit(app, tool: str, decision: str, **fields) -> None:
-    app.audit.record({"tool": tool, "mode": app.config.mode, "decision": decision,
-                      "kind": CONDITIONAL_KIND, **fields})
 
 
 def preview_conditional_order(app, *, symbol: str, type: str, quantity: str, order_type: str,
@@ -125,10 +127,7 @@ def preview_conditional_order(app, *, symbol: str, type: str, quantity: str, ord
         confirm_high_value_order=confirm_high_value_order, currency=currency,
     )
     # registering is allowed any time; the broker only fires during sessions
-    app.safety.check_guardrails(spec, is_market_open=True, enforce_hours=False)
-    token = app.safety.issue_token(spec)
-    _audit(app, "preview_conditional_order", "previewed", symbol=symbol, notional=spec.notional,
-           currency=spec.currency, clientOrderId=spec.client_order_id, token=token)
+    token = app.preview(spec, "preview_conditional_order")
     return {"confirmationToken": token, "clientOrderId": spec.client_order_id, "symbol": symbol,
             "type": type, "estimatedNotional": str(spec.notional), "currency": spec.currency,
             "expiresInSec": app.config.confirmation_ttl_sec, "mode": app.config.mode,
@@ -159,13 +158,8 @@ def preview_conditional_modify(app, conditional_order_id: str, *, type: str, qua
         modify_id=conditional_order_id,
     )
     spec.prev_notional = detail_notional(original)  # None -> the full new notional is counted
-    app.safety.check_guardrails(spec, is_market_open=True, enforce_hours=False,
-                                check_daily=True, prev_notional=spec.prev_notional)
-    token = app.safety.issue_token(spec)
-    _audit(app, "preview_conditional_modify", "modify_previewed",
-           conditionalOrderId=conditional_order_id, previousStatus=original.get("status"),
-           symbol=symbol, notional=spec.notional, currency=spec.currency,
-           clientOrderId=spec.client_order_id, token=token)
+    token = app.preview(spec, "preview_conditional_modify", conditionalOrderId=conditional_order_id,
+                        previousStatus=original.get("status"))
     return {"confirmationToken": token, "conditionalOrderId": conditional_order_id,
             "symbol": symbol, "type": type, "estimatedNotional": str(spec.notional),
             "currency": spec.currency, "expiresInSec": app.config.confirmation_ttl_sec,
@@ -178,9 +172,11 @@ def cancel_conditional_order(app, conditional_order_id: str) -> dict:
     previous = app.client.get_conditional_order(conditional_order_id)
     app.safety.check_symbol(previous["symbol"])
     app.client.cancel_conditional_order(conditional_order_id)
-    _audit(app, "cancel_conditional_order", "canceled", conditionalOrderId=conditional_order_id,
-           previousStatus=previous.get("status"))
-    return {"conditionalOrderId": conditional_order_id, "canceled": True}
+    result = {"conditionalOrderId": conditional_order_id, "canceled": True}
+    return app.record_success(result, {
+        "tool": "cancel_conditional_order", "kind": CONDITIONAL_KIND, "decision": "canceled",
+        "conditionalOrderId": conditional_order_id, "previousStatus": previous.get("status"),
+    })
 
 
 def list_conditional_orders(app, status: str = "OPEN", symbol: str | None = None,

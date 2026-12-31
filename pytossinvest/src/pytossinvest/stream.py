@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -35,6 +36,9 @@ class TossInvestStream:
 
     def __init__(self, client: Any, *, url: str = WS_URL,
                  ping_interval: float = PING_INTERVAL_SEC) -> None:
+        if not math.isfinite(ping_interval) or ping_interval <= 0:
+            raise ValueError("ping_interval must be finite and positive")
+        self._active = False
         self._client = client  # anything with access_token(), normally a TossInvestClient
         self._url = url
         self._ping_interval = ping_interval
@@ -44,14 +48,31 @@ class TossInvestStream:
     async def __aenter__(self) -> "TossInvestStream":
         from websockets.asyncio.client import connect  # optional dependency ([ws] extra)
 
-        token = await asyncio.to_thread(self._client.access_token)
-        self._ws = await connect(self._url, additional_headers={"Authorization": f"Bearer {token}"})
-        self._pinger = asyncio.create_task(self._keepalive())
+        if self._active:
+            raise RuntimeError("stream is already active")
+        self._active = True
+        try:
+            token = await asyncio.to_thread(self._client.access_token)
+            self._ws = await connect(self._url, additional_headers={"Authorization": f"Bearer {token}"})
+            self._pinger = asyncio.create_task(self._keepalive())
+        except BaseException:
+            self._active = False
+            raise
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        self._pinger.cancel()
-        await self._ws.close()
+        try:
+            if self._pinger is not None:
+                self._pinger.cancel()
+                # Retrieve an already failed send as well as a cancelled sleep.
+                # A keepalive failure must not mask the consumer's exception.
+                await asyncio.gather(self._pinger, return_exceptions=True)
+        finally:
+            try:
+                await self._ws.close()
+            finally:
+                self._ws = self._pinger = None
+                self._active = False
 
     async def subscribe(self, subscriptions: list[dict]) -> None:
         """Send the full subscription set. Items are {"type": ..., "codes": [...]}; an item

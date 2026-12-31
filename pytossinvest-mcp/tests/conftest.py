@@ -159,23 +159,25 @@ def fake_client():
     return FakeClient()
 
 
-def _make_stores(backend):
+def _make_stores(backend, starting_cash):
+    if starting_cash is None:
+        starting_cash = {"KRW": "10000000", "USD": "1000000"}
     if backend == "redis":
         import fakeredis
         from pytossinvest_mcp.redis_stores import RedisTokenStore, RedisSpendStore, RedisPaperStore
         r = fakeredis.FakeStrictRedis(decode_responses=True)
         return (RedisTokenStore(r), RedisSpendStore(r),
-                RedisPaperStore(r, starting_cash={"KRW": "10000000", "USD": "1000000"}))
+                RedisPaperStore(r, starting_cash=starting_cash))
     from pytossinvest_mcp.stores import MemoryTokenStore, MemorySpendStore
     from pytossinvest_mcp.paper import MemoryPaperStore
     return (MemoryTokenStore(), MemorySpendStore(),
-            MemoryPaperStore(starting_cash={"KRW": "10000000", "USD": "1000000"}))
+            MemoryPaperStore(starting_cash=starting_cash))
 
 
 def make_app(fake_client, tmp_path, *, mode="paper", backend="memory", now_kst=None, **settings_kw):
     settings = Settings(_env_file=None, mode=mode,
                         audit_log_path=str(tmp_path / "audit.log"), **settings_kw)
-    token_store, spend_store, paper_store = _make_stores(backend)
+    token_store, spend_store, paper_store = _make_stores(backend, settings_kw.get("paper_starting_cash"))
     paper = PaperBroker(paper_store, next_id=_counter("paper"))
     safety = SafetyManager(settings, now=lambda: 1000.0, today=lambda: date(2026, 6, 17),
                            gen_id=_counter("cli"),

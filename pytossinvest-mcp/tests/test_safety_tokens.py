@@ -232,3 +232,29 @@ def test_restore_spend_survives_a_damaged_client_order_id():
     m.restore_spend(events)  # must not raise: a damaged line never blocks boot
 
     assert m.spend_store.current(date(2026, 6, 17).isoformat(), "KRW") == Decimal("300")
+
+
+def test_confirmation_expires_at_ttl_boundary():
+    clock = Clock()
+    m = _mgr(clock)
+    token = m.issue_token(_spec(m))
+    clock.advance(120)
+    with pytest.raises(GuardrailError, match="expired-confirmation"):
+        m.consume(token)
+
+
+def test_bad_currency_or_timestamp_cannot_break_restoration():
+    m = _mgr(Clock())
+    event = dict(ts="2026-06-17T01:00:00+00:00", decision="reserved", notional="42")
+    m.restore_spend([dict(event, currency=[]), dict(event, ts="9999-12-31T23:30:00Z"), event])
+    assert m.spend_store.current("2026-06-17", "KRW") == Decimal("42")
+
+
+def test_restore_charges_the_reservation_day_when_results_arrive_after_midnight():
+    m = _mgr(Clock())
+    reservation = dict(decision="reserved", clientOrderId="before", notional="10",
+                       spendDay="2026-06-17", ts="2026-06-17T15:00:01Z")
+    yesterday = dict(reservation, spendDay="2026-06-16", clientOrderId="another",
+                     decision="placed", ts="2026-06-16T15:00:02Z", notional="90")
+    m.restore_spend([reservation, yesterday])
+    assert m.spend_store.current("2026-06-17", "KRW") == Decimal("10")

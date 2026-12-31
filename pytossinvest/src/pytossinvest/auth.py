@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 import time as _time
 from typing import Callable, ContextManager, Protocol
@@ -94,6 +95,8 @@ class TokenManager:
                 self._cache.discard(stale)
 
     def _fetch(self) -> str:
+        if not self._client_id or not self._client_secret:
+            raise OAuthError("missing-credentials", "client_id and client_secret are required")
         resp = self._http.post(
             "/oauth2/token",
             data={
@@ -106,14 +109,19 @@ class TokenManager:
         if resp.status_code != 200:
             try:
                 err_body = resp.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 err_body = {}
             raise oauth_error_from_response(resp.status_code, err_body)
         try:
             body = resp.json()
             token = body["access_token"]
+            if (not isinstance(token, str) or not token or not token.isascii()
+                    or not token.isprintable() or " " in token):
+                raise ValueError
             ttl = float(body["expires_in"])
-        except (ValueError, KeyError, TypeError):
+            if isinstance(body["expires_in"], bool) or not math.isfinite(ttl) or ttl <= 0:
+                raise ValueError
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
             raise OAuthError(
                 "invalid-response", "200 token response was malformed", http_status=200
             ) from None

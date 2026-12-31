@@ -6,7 +6,11 @@ WORKDIR /app
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt && pip check
 
-ENV TOSSINVEST_TRANSPORT=http \
+RUN install -d -m 0700 -o 10001 -g 10001 /data
+WORKDIR /data
+USER 10001:10001
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    TOSSINVEST_TRANSPORT=http \
     TOSSINVEST_HTTP_HOST=0.0.0.0 \
     TOSSINVEST_HTTP_PORT=8000 \
     TOSSINVEST_STATE_BACKEND=memory

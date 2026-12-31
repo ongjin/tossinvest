@@ -6,6 +6,37 @@ MCP 서버를 띄우는 방법은 두 가지다. 소스에서 빌드하는 로�
 
 로컬 스택은 [pytossinvest-mcp/README.md](../../pytossinvest-mcp/README.md) 의 'HTTP 원격 모드'를 본다. PyPI 에 새 버전을 내는 절차는 [release.md](release.md).
 
+## 로컬 스택과 컨테이너 권한
+
+- 소스 이미지는 `uv.lock`으로 Redis·HTTP 의존성을 빌드한다. 실행 이미지에는 설치한 가상환경만 복사하고 서버를 직접 시작한다. PyPI 이미지는 `requirements.txt`의 배포 버전을 그대로 사용한다.
+- 두 이미지는 UID/GID 10001, 작업 디렉터리 `/data`로 실행한다. memory 모드에서 로그를 마운트할 때는 이 사용자에게 쓰기 권한이 필요하다. 기존 `/app` 상대 경로를 쓰던 배포는 교체 전에 로그 위치를 확인한다.
+- 소스 Compose의 호스트 바인딩은 기본 `127.0.0.1:8000`이다. 다른 바인딩이 필요하면 `TOSSINVEST_PUBLISH_HOST`를 명시한다. 컨테이너 안에서는 `0.0.0.0`을 쓴다. 원격 접속은 TLS 프록시를 권장한다.
+- `deploy/.env.example`의 bearer는 비어 있다. 설정하지 않으면 Compose가 시작을 거부한다. 주문 한도·종목 목록·계좌·최소 지연 등은 `.env`에 명시한 값만 전달한다. 실거래는 `MODE=live`와 `ALLOW_LIVE=1`이 모두 필요하다(각각 `TOSSINVEST_` 접두사).
+- Redis의 확인 토큰 키 형식과 모의 체결 동시성 처리가 바뀌었다. 전환 전 진행 중인 요청을 마치고 같은 Redis를 쓰는 서버를 함께 교체한다. 구버전 토큰으로 보낸 주문 결과가 불명확하면 주문 목록부터 조회한다. 기존 `paper` 키와 일일 누계는 유지한다.
+
+## Redis 모의 거래 저장 형식
+
+소스 이미지를 Redis와 함께 쓰는 경우에 해당한다. `paper` 키의 기존 JSON은 그대로 읽는다. 첫 신규 모의 체결이 성공하면 같은 키가 해시로 바뀐다. 조회만 하거나 거절된 주문을 처리할 때는 변환하지 않는다. 변환 중에는 기존 이력과 새 해시가 함께 들어갈 메모리가 필요하다. 실계좌와 일일 한도 키는 대상에서 제외된다.
+
+**JSON 전용 구버전으로 복구하려면** 쓰기 인스턴스를 모두 중지한 뒤 Redis를 백업한다. 새 이미지가 아직 설치된 상태에서 아래 명령을 `deploy/`에서 실행한다. 복구 검증에 실패하면 이전 서버를 시작하지 않는다. 성공하면 구버전 이미지를 시작한다.
+
+```bash
+docker compose run --rm --no-deps -T mcp python - <<'PYTHON'
+import os
+import redis
+from pytossinvest_mcp.redis_stores import RedisPaperStore
+
+with redis.Redis.from_url(os.environ["TOSSINVEST_REDIS_URL"], decode_responses=True) as client:
+    if client.type("paper") == "hash":
+        store = RedisPaperStore(client, starting_cash={})
+        before = store.load()
+        store.restore_legacy_format()
+        if client.type("paper") != "string" or store.load() != before:
+            raise RuntimeError("paper conversion verification failed")
+        print("Verified JSON snapshot", len(before.orders))
+PYTHON
+```
+
 ## 구성
 
 | 파일 | 역할 |

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import functools
+import logging
 import time as _time
+from contextlib import ExitStack
 from datetime import datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -29,12 +31,13 @@ def _redis_from_url(url: str):
     return redis.Redis.from_url(url, decode_responses=True)
 
 
-def _build_stores(settings: Settings):
+def _build_stores(settings: Settings, redis_client=None):
     if settings.state_backend == "redis":
         from .redis_stores import RedisTokenStore, RedisSpendStore, RedisPaperStore
         from .audit import RedisAuditSink
-        r = _redis_from_url(settings.redis_url)
-        return (RedisTokenStore(r), RedisSpendStore(r),
+        r = redis_client if redis_client is not None else _redis_from_url(settings.redis_url)
+        scope = (settings.mode, settings.base_url, settings.client_id, settings.account_seq)
+        return (RedisTokenStore(r, scope=scope), RedisSpendStore(r),
                 RedisAuditSink(r),
                 RedisPaperStore(r, starting_cash=settings.paper_starting_cash))
     from .stores import MemoryTokenStore, MemorySpendStore
@@ -44,8 +47,8 @@ def _build_stores(settings: Settings):
             MemoryPaperStore(starting_cash=settings.paper_starting_cash))
 
 
-def build_app_context(settings: Settings, *, client) -> AppContext:
-    token_store, spend_store, audit, paper_store = _build_stores(settings)
+def build_app_context(settings: Settings, *, client, redis_client=None) -> AppContext:
+    token_store, spend_store, audit, paper_store = _build_stores(settings, redis_client)
     paper = PaperBroker(paper_store)
     safety = SafetyManager(
         settings,
@@ -54,15 +57,16 @@ def build_app_context(settings: Settings, *, client) -> AppContext:
         token_store=token_store,
         spend_store=spend_store,
     )
-    safety.restore_spend(audit.read_events())  # memory: rebuild today; redis: seed is no-op
+    if settings.state_backend == "memory" and settings.mode != "read_only":
+        safety.restore_spend(audit.iter_events())
     return AppContext(
         config=settings, client=client, paper=paper, safety=safety, audit=audit,
         now_kst=lambda: datetime.now(_KST),
     )
 
 
-def build_server(settings: Settings, *, client, cache_hints=None) -> MCPServer:
-    app = build_app_context(settings, client=client)
+def build_server(settings: Settings, *, client, cache_hints=None, redis_client=None) -> MCPServer:
+    app = build_app_context(settings, client=client, redis_client=redis_client)
     mcp = MCPServer("pytossinvest-mcp", version=__version__, cache_hints=cache_hints)
     _register_reads(mcp, app)
     if settings.mode != "read_only":
@@ -269,7 +273,8 @@ def _register_writes(mcp: MCPServer, app: AppContext) -> None:
     @mcp_tool(name="preview_modify",
               description="STEP 1 of 2 to modify a LIVE open order. Merges the amendment with the "
                           "original order, validates it against guardrails, and returns a "
-                          "confirmation_token. live only. Money/quantity are strings.")
+                          "confirmation_token. US orders accept price changes only. Omit quantity "
+                          "for US orders and price for MARKET. Money/quantity are strings.")
     def preview_modify(order_id: str, order_type: OrderType, price: "str | None" = None,
                        quantity: "str | None" = None, confirm_high_value_order: bool = False) -> dict:
         return T.preview_modify(app, order_id, order_type=order_type, price=price,
@@ -277,7 +282,8 @@ def _register_writes(mcp: MCPServer, app: AppContext) -> None:
 
     @mcp_tool(name="modify_order",
               description="STEP 2 of 2. Apply the modification validated by preview_modify, using its "
-                          "confirmation_token (returns a NEW orderId). live only; idempotent.")
+                          "confirmation_token (returns a NEW orderId). Live only. Check the order "
+                          "status after a timeout before retrying a modification.")
     def modify_order(confirmation_token: str) -> dict:
         return T.modify_order(app, confirmation_token=confirmation_token)
 
@@ -349,7 +355,7 @@ def run_server(settings: Settings, mcp) -> None:
         mcp.run()  # stdio transport (default) for MCP clients like Claude Desktop
 
 
-def _token_cache(settings: Settings):
+def _token_cache(settings: Settings, redis_client):
     """Instances behind one redis share the broker's single live access token. Without that
     each would issue its own and revoke the others' on every call."""
     if settings.state_backend != "redis":
@@ -357,21 +363,33 @@ def _token_cache(settings: Settings):
     from .token_cache import RedisTokenCache
 
     return RedisTokenCache(
-        _redis_from_url(settings.redis_url),
+        redis_client if redis_client is not None else _redis_from_url(settings.redis_url),
         client_id=settings.client_id, client_secret=settings.client_secret,
     )
 
 
-def build_client(settings: Settings):
+def build_client(settings: Settings, *, redis_client=None):
     from pytossinvest import TossInvestClient
 
     return TossInvestClient(
         settings.client_id, settings.client_secret, base_url=settings.base_url,
-        account_seq=settings.account_seq, token_cache=_token_cache(settings),
+        account_seq=settings.account_seq, token_cache=_token_cache(settings, redis_client),
     )
 
 
 def main() -> None:
     settings = Settings()
-    mcp = build_server(settings, client=build_client(settings))
-    run_server(settings, mcp)
+    with ExitStack() as resources:
+        # HTTPX logs full request URLs at INFO, including order IDs and symbols.
+        # Limit this to the CLI lifetime so embedded SDK users retain their settings.
+        http_log = logging.getLogger("httpx")
+        if http_log.level < logging.WARNING:
+            resources.callback(http_log.setLevel, http_log.level)
+            http_log.setLevel(max(logging.WARNING, http_log.getEffectiveLevel()))
+        redis_client = None
+        if settings.state_backend == "redis":
+            redis_client = _redis_from_url(settings.redis_url)
+            resources.callback(redis_client.close)
+        client = resources.enter_context(build_client(settings, redis_client=redis_client))
+        mcp = build_server(settings, client=client, redis_client=redis_client)
+        run_server(settings, mcp)

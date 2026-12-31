@@ -3,34 +3,40 @@ from __future__ import annotations
 from datetime import datetime, time
 
 
-def _parse_hhmm(value: str) -> time:
-    parts = value.split(":")
-    return time(int(parts[0]), int(parts[1]))
-
-
-def is_market_open(calendar: "dict | None", now_kst: datetime, country: str) -> bool:
-    """Best-effort: open iff `now_kst` falls in today's regular-market session.
-
-    Tolerates missing/closed/unknown shapes by returning False. The API gives all
-    times in KST. A US session stated in KST wraps past midnight (e.g. 23:30->06:00);
-    when startTime > endTime the window is treated as [start, 24:00) ∪ [00:00, end).
-    The v1 hours gate runs only in live mode and can be overridden via
-    enforce_market_hours=False.
-    """
-    today = (calendar or {}).get("today") or {}
-    if country.upper() == "KR":
-        session = (today.get("integrated") or {}).get("regularMarket") or {}
-    else:
-        session = today.get("regularMarket") or {}
+def _session_contains(session: dict, now: datetime, *, allow_time_only: bool) -> bool:
     start, end = session.get("startTime"), session.get("endTime")
-    if not start or not end:
+    if not isinstance(start, str) or not isinstance(end, str):
         return False
     try:
-        start_t, end_t = _parse_hhmm(start), _parse_hhmm(end)
-    except (ValueError, IndexError):
-        return False  # malformed time string -> treat as closed (safe default)
-    now_t = now_kst.time()
-    if start_t <= end_t:
-        return start_t <= now_t < end_t
-    # wraps past midnight (US session stated in KST)
-    return now_t >= start_t or now_t < end_t
+        # Older fixtures supply only local clock times. Never project an undated
+        # previous session onto today (in particular on a US holiday).
+        if allow_time_only and len(start) == len(end) == 5 and start[2] == end[2] == ":":
+            opening, closing = time.fromisoformat(start), time.fromisoformat(end)
+            if opening > closing:
+                return now.time() >= opening or now.time() < closing
+            return opening <= now.time() < closing
+
+        opening_at, closing_at = datetime.fromisoformat(start), datetime.fromisoformat(end)
+        if not (opening_at.tzinfo and closing_at.tzinfo and now.tzinfo):
+            return False
+        return opening_at <= now < closing_at
+    except ValueError:
+        return False
+
+
+def is_market_open(calendar: dict | None, now_kst: datetime, country: str) -> bool:
+    """Regular sessions include their start and exclude their end. The US session
+    that is open just after midnight KST can be on the preceding business day."""
+    if not isinstance(calendar, dict) or country.upper() not in ("KR", "US"):
+        return False
+    domestic = country.upper() == "KR"
+    for key in (("today",) if domestic else ("today", "previousBusinessDay")):
+        day = calendar.get(key)
+        if domestic and isinstance(day, dict):
+            day = day.get("integrated")
+        session = day.get("regularMarket") if isinstance(day, dict) else None
+        if isinstance(session, dict) and _session_contains(
+            session, now_kst, allow_time_only=key == "today"
+        ):
+            return True
+    return False

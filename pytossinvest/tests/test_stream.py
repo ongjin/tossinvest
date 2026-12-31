@@ -63,3 +63,59 @@ def test_client_exposes_its_access_token():
     respx.post(f"{base}/oauth2/token").mock(return_value=httpx.Response(
         200, json={"access_token": "tok-1", "token_type": "Bearer", "expires_in": 3600}))
     assert TossInvestClient("cid", "secret", base_url=base).access_token() == "tok-1"
+
+
+@pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf")])
+def test_keepalive_interval_must_be_positive_and_finite(interval):
+    with pytest.raises(ValueError):
+        TossInvestStream(_TokenOnly(), ping_interval=interval)
+
+
+def test_reentering_stream_cannot_orphan_a_connection_or_keepalive():
+    async def handler(ws):
+        await ws.wait_closed()
+
+    async def run():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            stream = TossInvestStream(_TokenOnly(), url=f"ws://127.0.0.1:{port}")
+            async with stream:
+                pinger = stream._pinger
+                with pytest.raises(RuntimeError):
+                    async with stream:
+                        pass
+            assert pinger.done()
+            assert stream._ws is None and stream._pinger is None
+            async with stream:
+                await stream.subscribe([])
+
+    asyncio.run(run())
+
+
+def test_close_waits_for_cancelled_keepalive(monkeypatch):
+    async def run():
+        entered, finished = asyncio.Event(), asyncio.Event()
+
+        async def ping():
+            try:
+                entered.set()
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                finished.set()
+
+        class Connection:
+            async def close(self):
+                pass
+
+        async def connect(*args, **kwargs):
+            return Connection()
+
+        monkeypatch.setattr("websockets.asyncio.client.connect", connect)
+        stream = TossInvestStream(_TokenOnly())
+        monkeypatch.setattr(stream, "_keepalive", ping)
+        async with stream:
+            await entered.wait()
+        assert finished.is_set()
+
+    asyncio.run(run())

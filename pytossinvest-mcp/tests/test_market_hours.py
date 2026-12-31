@@ -43,3 +43,27 @@ def test_unknown_shape_is_closed():
 def test_malformed_time_is_closed():
     bad = {"today": {"integrated": {"regularMarket": {"startTime": "garbage", "endTime": "15:30"}}}}
     assert is_market_open(bad, _kst(10, 0), "KR") is False
+
+
+def test_kr_session_uses_calendar_dates_and_offsets():
+    cal = {"today": {"integrated": {"regularMarket": {
+        "startTime": "2026-06-17T09:00:00+09:00", "endTime": "2026-06-17T06:30:00Z",
+    }}}}
+    assert is_market_open(cal, _kst(9, 0), "KR")
+    assert not is_market_open(cal, _kst(15, 30), "KR")
+    assert not is_market_open(cal, _kst(10, 0).replace(day=18), "KR")
+
+
+def test_us_session_after_midnight_belongs_to_previous_business_day():
+    cal = {"today": {"regularMarket": None}, "previousBusinessDay": {"regularMarket": {
+        "startTime": "2026-06-16T22:30:00+09:00", "endTime": "2026-06-17T05:00:00+09:00",
+    }}}
+    assert is_market_open(cal, _kst(4, 59), "US")
+    assert not is_market_open(cal, _kst(5, 0), "US")
+    assert not is_market_open(cal, _kst(23, 0), "US")
+
+
+def test_malformed_calendar_is_closed():
+    for session in ([], True, {"startTime": 9, "endTime": "15:30"},
+                    {"startTime": "09:00:bad", "endTime": "15:30"}):
+        assert not is_market_open({"today": {"regularMarket": session}}, _kst(10, 0), "US")

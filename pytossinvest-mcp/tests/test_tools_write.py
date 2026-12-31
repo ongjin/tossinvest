@@ -1,11 +1,17 @@
 import json
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 import pytossinvest_mcp.tools as T
 from pytossinvest_mcp.safety import GuardrailError
 from pytossinvest_mcp.paper import PaperError
+
+
+def _audit_entries(app):
+    lines = Path(app.config.audit_log_path).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
 
 
 def test_get_order_readiness_paper(app_factory):
@@ -50,8 +56,7 @@ def test_preview_then_place_fills_paper_and_audits(app_factory):
     with pytest.raises(GuardrailError):
         T.place_order(app, confirmation_token=pv["confirmationToken"])
     # audit log: the preview, the reservation written before the fill, then the fill
-    lines = open(app.config.audit_log_path, encoding="utf-8").read().strip().splitlines()
-    logged = [(json.loads(l)["tool"], json.loads(l)["decision"]) for l in lines]
+    logged = [(e["tool"], e["decision"]) for e in _audit_entries(app)]
     assert logged == [("preview_order", "previewed"), ("place_order", "reserved"),
                       ("place_order", "placed")]
 
@@ -99,8 +104,7 @@ def test_place_audit_records_currency_and_notional(app_factory):
     pv = T.preview_order(app, symbol="005930", side="BUY", order_type="LIMIT",
                          quantity="10", price="70000")
     T.place_order(app, confirmation_token=pv["confirmationToken"])
-    lines = open(app.config.audit_log_path, encoding="utf-8").read().strip().splitlines()
-    placed = [json.loads(l) for l in lines if json.loads(l)["decision"] == "placed"][0]
+    placed = next(e for e in _audit_entries(app) if e["decision"] == "placed")
     assert placed["currency"] == "KRW"
     assert placed["notional"] == "700000"
 
@@ -171,8 +175,7 @@ def test_preview_modify_enforces_per_order_cap(app_factory, fake_client):
 def test_cancel_records_previous_status(app_factory, fake_client):
     app = app_factory(mode="live", allow_live=True)
     T.cancel_order(app, "real-1")
-    lines = open(app.config.audit_log_path, encoding="utf-8").read().strip().splitlines()
-    entry = json.loads(lines[-1])
+    entry = _audit_entries(app)[-1]
     assert entry["decision"] == "canceled"
     assert entry["previousStatus"] == "PENDING"
 
@@ -252,8 +255,7 @@ def test_preview_uses_authoritative_currency_from_api(app_factory, fake_client):
     pv = T.preview_order(app, symbol="005930", side="BUY", order_type="LIMIT",
                          quantity="1", price="100")
     T.place_order(app, confirmation_token=pv["confirmationToken"])
-    placed = [json.loads(l) for l in open(app.config.audit_log_path, encoding="utf-8")
-              if json.loads(l)["decision"] == "placed"][0]
+    placed = next(e for e in _audit_entries(app) if e["decision"] == "placed")
     assert placed["currency"] == "USD"  # authoritative, not symbol-shape KRW
 
 
@@ -265,14 +267,14 @@ def test_preview_falls_back_to_symbol_shape_when_price_lookup_fails(app_factory,
     pv = T.preview_order(app, symbol="AAPL", side="BUY", order_type="LIMIT",
                          quantity="1", price="100")
     T.place_order(app, confirmation_token=pv["confirmationToken"])
-    placed = [json.loads(l) for l in open(app.config.audit_log_path, encoding="utf-8")
-              if json.loads(l)["decision"] == "placed"][0]
+    placed = next(e for e in _audit_entries(app) if e["decision"] == "placed")
     assert placed["currency"] == "USD"  # AAPL -> symbol-shape fallback
 
 
 def test_market_preview_uses_single_price_call(app_factory, fake_client):
     app = app_factory(mode="paper")
     pv = T.preview_order(app, symbol="005930", side="BUY", order_type="MARKET", quantity="10")
+    assert pv["estimatedNotional"] == "700000"
     n = sum(1 for c in fake_client.calls if c[0] == "get_prices")
     assert n == 1  # currency + ref price share one call
 
@@ -621,8 +623,7 @@ def test_the_broker_error_surfaces_when_the_reservation_cannot_be_released(app_f
     with pytest.raises(BusinessRuleError):
         T.place_order(app, confirmation_token=token)
 
-    lines = open(app.config.audit_log_path, encoding="utf-8").read().strip().splitlines()
-    last = json.loads(lines[-1])
+    last = _audit_entries(app)[-1]
     assert (last["decision"], last["reservation"]) == ("error", "kept")
 
 
@@ -719,3 +720,271 @@ def test_readiness_paper_without_keys_stays_offline(app_factory, fake_client):
     out = T.get_order_readiness(app, "AAPL")
     assert not fake_client.calls
     assert (out["currency"], out["buyingPower"]) == ("USD", "1000000")
+
+
+@pytest.mark.parametrize("operation", ["place", "modify"])
+def test_hours_checked_again_at_confirmation(app_factory, fake_client, operation):
+    app = app_factory(mode="live", allow_live=True)
+    if operation == "place":
+        pv = T.preview_order(app, symbol="005930", side="BUY", order_type="LIMIT",
+                             quantity="1", price="71000")
+        execute = T.place_order
+    else:
+        pv = T.preview_modify(app, "real-1", order_type="LIMIT", price="71000")
+        execute = T.modify_order
+    closing = app.now_kst().replace(hour=15, minute=30)
+    app.now_kst = lambda: closing
+    with pytest.raises(GuardrailError, match="market-closed"):
+        execute(app, confirmation_token=pv["confirmationToken"])
+    assert not fake_client.place_payloads
+    assert not any(c[0] == "modify_order" for c in fake_client.calls)
+    assert [e["decision"] for e in app.audit.read_events()] == [
+        "previewed" if operation == "place" else "modify_previewed"
+    ]
+
+
+def test_us_modify_uses_original_quantity_for_cap_only(app_factory, fake_client):
+    app = app_factory(mode="live", allow_live=True, enforce_market_hours=False)
+    fake_client.get_order = lambda oid: dict(orderId=oid, symbol="AAPL", side="BUY",
+                                             price="100", quantity="3", currency="USD")
+    fake_client.get_prices = lambda symbols: []
+    preview = T.preview_modify(app, "us", order_type="LIMIT", price="105")
+    assert preview["estimatedNotional"] == "315"
+    T.modify_order(app, confirmation_token=preview["confirmationToken"])
+    assert fake_client.calls[-1][2].get("quantity") is None
+    assert app.safety.spend_store.current("2026-06-17", "USD") == Decimal("15")
+    with pytest.raises(GuardrailError, match="invalid-order-params"):
+        T.preview_modify(app, "us", order_type="LIMIT", quantity="2", price="101")
+
+
+def test_market_modify_uses_quote_instead_of_old_limit_price(app_factory, fake_client):
+    app = app_factory(mode="live", allow_live=True, enforce_market_hours=False)
+    fake_client.get_order = lambda oid: dict(orderId=oid, symbol="005930", side="BUY",
+                                             price="62000", quantity="3")
+    preview = T.preview_modify(app, "kr", order_type="MARKET")
+    assert preview["estimatedNotional"] == "210000"
+    T.modify_order(app, confirmation_token=preview["confirmationToken"])
+    assert fake_client.calls[-1][2].get("price") is None
+    assert fake_client.calls[-1][2]["quantity"] == "3"
+    assert app.safety.spend_store.current("2026-06-17", "KRW") == Decimal("24000")
+
+
+@pytest.mark.parametrize("params", [
+    dict(order_type="MARKET", price="1", quantity="1"),
+    dict(order_type="LIMIT", order_amount="10"),
+    dict(order_type="MARKET", order_amount="10"),  # KRW
+])
+def test_preview_rejects_inconsistent_order_fields(app_factory, params):
+    app = app_factory()
+    with pytest.raises(GuardrailError, match="invalid-order-params"):
+        T.preview_order(app, symbol="005930", side="BUY", **params)
+    assert not app.audit.read_events()
+
+
+@pytest.mark.parametrize("last", ["0", "-1"])
+def test_market_preview_requires_positive_quote(app_factory, fake_client, last):
+    from pytossinvest.models import Price
+    fake_client.get_prices = lambda symbols: [Price(symbol="005930", last_price=last, currency="KRW")]
+    with pytest.raises(GuardrailError, match="invalid-order-value"):
+        T.preview_order(app_factory(), symbol="005930", side="BUY", order_type="MARKET", quantity="1")
+
+
+def test_preview_maps_unavailable_daily_counter_to_guardrail(app_factory):
+    app = app_factory()
+
+    def disconnected(*args):
+        raise ConnectionError("connection lost")
+
+    app.safety.spend_store.current = disconnected
+    with pytest.raises(GuardrailError, match="state-unavailable"):
+        T.preview_order(app, symbol="005930", side="BUY", order_type="LIMIT", quantity="1", price="1")
+
+
+@pytest.mark.parametrize("symbol, currency", [("AAPL", "KRW"), ("005930", "USD")])
+def test_market_confirmation_requires_same_symbol_and_currency(app_factory, fake_client, symbol, currency):
+    from pytossinvest.models import Price
+    app = _live_cap_app(app_factory)
+    token = T.preview_order(app, symbol="005930", side="BUY", order_type="MARKET",
+                            quantity="1")["confirmationToken"]
+    fake_client.get_prices = lambda symbols: [Price(symbol=symbol, currency=currency, last_price="9")]
+    with pytest.raises(GuardrailError, match="quote-mismatch"):
+        T.place_order(app, confirmation_token=token)
+    assert not fake_client.place_payloads
+
+
+@pytest.mark.parametrize("conditional", [False, True])
+def test_read_only_direct_cancellation_never_reaches_broker(app_factory, fake_client, conditional):
+    from pytossinvest_mcp import conditional as co
+    app = app_factory(mode="read_only")
+    cancel = co.cancel_conditional_order if conditional else T.cancel_order
+    with pytest.raises(GuardrailError, match="read-only"):
+        cancel(app, "some-id")
+    assert not fake_client.calls
+
+
+def test_read_only_direct_preview_has_no_side_effects(app_factory, fake_client):
+    app = app_factory(mode="read_only")
+    with pytest.raises(GuardrailError, match="read-only"):
+        T.preview_order(app, symbol="005930", side="BUY", order_type="LIMIT", quantity="1", price="1")
+    assert not fake_client.calls and not app.audit.read_events()
+
+
+@pytest.mark.parametrize("conditional", [False, True])
+def test_cancel_success_with_unavailable_audit_returns_warning(app_factory, conditional):
+    from pytossinvest_mcp import conditional as co
+    app = _live_cap_app(app_factory)
+    _audit_failing_on(app, "canceled")
+    cancel = co.cancel_conditional_order if conditional else T.cancel_order
+    result = cancel(app, "id")
+    assert result.get("canceled") if conditional else result["orderId"] == "real-3"
+    assert "warning" in result
+
+
+def test_preview_logging_failure_discards_the_unused_token(app_factory):
+    app = _live_cap_app(app_factory)
+    _audit_failing_on(app, "previewed")
+    with pytest.raises(GuardrailError, match="state-unavailable"):
+        _preview_600k(app)
+    assert not app.safety.token_store._d
+
+
+def test_modify_rechecks_daily_counter_before_execution(app_factory, fake_client):
+    app = _live_cap_app(app_factory)
+    pv = T.preview_modify(app, "real-1", order_type="LIMIT", price="71000")
+
+    def unavailable(*args):
+        raise ConnectionError("counter unavailable")
+
+    app.safety.spend_store.current = unavailable
+    with pytest.raises(GuardrailError, match="state-unavailable"):
+        T.modify_order(app, confirmation_token=pv["confirmationToken"])
+    assert not any(c[0] == "modify_order" for c in fake_client.calls)
+
+
+def test_modify_retry_at_daily_limit_counts_the_held_delta_once(app_factory, fake_client):
+    app = app_factory(mode="live", allow_live=True, enforce_market_hours=False, daily_order_limit="10000")
+    pv = T.preview_modify(app, "real-1", order_type="LIMIT", price="71000")
+    saved = fake_client.modify_order
+
+    def unknown(*args, **kwargs):
+        raise TimeoutError
+
+    fake_client.modify_order = unknown
+    with pytest.raises(TimeoutError):
+        T.modify_order(app, confirmation_token=pv["confirmationToken"])
+    fake_client.modify_order = saved
+    T.modify_order(app, confirmation_token=pv["confirmationToken"])
+    assert app.safety.spend_store.current("2026-06-17", "KRW") == Decimal("10000")
+
+
+def test_internal_quote_errors_do_not_silently_change_the_order_currency(app_factory, fake_client):
+    def broken_feed(symbols):
+        raise AttributeError("malformed feed adapter")
+
+    fake_client.get_prices = broken_feed
+    app = _live_cap_app(app_factory)
+    with pytest.raises(AttributeError):
+        _preview_600k(app)
+    assert not app.audit.read_events()
+
+
+def test_failed_reservation_sync_is_released_on_restart(app_factory, fake_client, monkeypatch):
+    import os
+
+    app = _live_cap_app(app_factory)
+    token = _preview_600k(app)
+
+    def fail_sync(fd):
+        raise OSError("fsync failed after append")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(GuardrailError, match="state-unavailable"):
+        T.place_order(app, confirmation_token=token)
+    assert not fake_client.place_payloads
+    assert app.safety.spend_store.current("2026-06-17", "KRW") == 0
+    restarted = _live_cap_app(app_factory)
+    restarted.safety.restore_spend(restarted.audit.iter_events())
+    assert restarted.safety.spend_store.current("2026-06-17", "KRW") == 0
+
+
+def test_lost_response_does_not_encourage_duplicate_preview(app_factory, fake_client):
+    app = _live_cap_app(app_factory)
+    token = _preview_600k(app)
+    T.place_order(app, confirmation_token=token)  # response lost en route to the caller
+    with pytest.raises(GuardrailError, match="list_orders") as stopped:
+        T.place_order(app, confirmation_token=token)
+    assert stopped.value.code == "invalid-confirmation"
+    assert len(fake_client.place_payloads) == 1
+
+
+@pytest.mark.parametrize("operation", ["place", "modify"])
+def test_failed_final_token_read_does_not_charge_unsent_order(
+        operation, app_factory, fake_client, monkeypatch):
+    app = _live_cap_app(app_factory)
+    if operation == "place":
+        token = _preview_600k(app)
+        submit = T.place_order
+    else:
+        token = T.preview_modify(app, "orig", order_type="LIMIT", price="71000")["confirmationToken"]
+        submit = T.modify_order
+
+    def unavailable(token):
+        raise ConnectionError("cannot read confirmation")
+
+    record = app.audit.record
+
+    def disconnect_after_reserving(event):
+        record(event)
+        if event["decision"] == "reserved":
+            monkeypatch.setattr(app.safety.token_store, "get", unavailable)
+
+    monkeypatch.setattr(app.audit, "record", disconnect_after_reserving)
+    with pytest.raises(GuardrailError, match="state-unavailable"):
+        submit(app, confirmation_token=token)
+    assert not fake_client.place_payloads and not any(c[0] == "modify_order" for c in fake_client.calls)
+    assert app.safety.spend_store.current("2026-06-17", "KRW") == 0
+    assert app.audit.read_events()[-1]["reservation"] == "released"
+
+
+def test_missing_modify_receipt_keeps_token_and_delta_without_reporting_success(
+        app_factory, fake_client, monkeypatch):
+    import httpx
+    from pytossinvest import TossInvestClient, TossInvestError
+
+    app = _live_cap_app(app_factory)
+    preview = T.preview_modify(app, "o1", order_type="LIMIT", price="71000")
+    token = preview["confirmationToken"]
+    with TossInvestClient("cid", "secret", account_seq=1) as client:
+        monkeypatch.setattr(client._token, "get_token", lambda: "tok")
+        monkeypatch.setattr(client._http, "request", lambda *a, **kw: httpx.Response(200, json={"result": {}}))
+        fake_client.modify_order = client.modify_order
+        with pytest.raises(TossInvestError, match="list_orders"):
+            T.modify_order(app, confirmation_token=token)
+    assert app.safety.consume(token).modify_order_id == "o1"
+    assert app.safety.spend_store.current("2026-06-17", "KRW") == Decimal("10000")
+    events = app.audit.read_events()
+    assert events[-1]["reservation"] == "kept"
+    assert not any(e["decision"] == "modified" for e in events)
+
+
+@pytest.mark.parametrize("prior_timeout,expected", [(False, "0"), (True, "600000")])
+def test_missing_credentials_only_release_a_first_unsent_attempt(
+        app_factory, fake_client, monkeypatch, prior_timeout, expected):
+    from pytossinvest import OAuthError, TossInvestClient
+
+    app = _live_cap_app(app_factory)
+    token = _preview_600k(app)
+    if prior_timeout:
+        def timeout(**kwargs):
+            raise TimeoutError
+
+        fake_client.place_order = timeout
+        with pytest.raises(TimeoutError):
+            T.place_order(app, confirmation_token=token)
+
+    with TossInvestClient("", "", account_seq=1, base_url="https://broker.example.test") as client:
+        monkeypatch.setattr(client._http, "send", lambda *a, **kw: pytest.fail("unexpected request"))
+        fake_client.place_order = client.place_order
+        with pytest.raises(OAuthError, match="missing-credentials"):
+            T.place_order(app, confirmation_token=token)
+    assert app.safety.spend_store.current("2026-06-17", "KRW") == Decimal(expected)

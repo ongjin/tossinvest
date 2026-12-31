@@ -3,3 +3,9 @@ __pycache__/
 
 # local Claude Code MCP config (holds bearer token — never commit)
 .mcp.json
+
+# Local credentials and the account activity log
+.env
+.env.*
+!.env.example
+pytossinvest-mcp-audit.log*

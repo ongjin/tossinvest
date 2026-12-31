@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import datetime
+from http import HTTPStatus
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from .audit import AuditLog
+import httpx
+from pytossinvest.errors import OAuthError, SendDeadlineError, TossInvestError
+from pytossinvest.money import to_decimal
+
+from . import market_hours
+from .amounts import product
+from .audit import AuditLog, RedisAuditSink
 from .config import Settings
-from .paper import PaperBroker, PaperOrder
+from .paper import PaperBroker, PaperError, PaperOrder
 from .safety import (
-    CONDITIONAL_KIND, Attempt, GuardrailError, SafetyManager, order_currency,
+    CONDITIONAL_KIND, Attempt, ConfirmationError, GuardrailError, OrderSpec, SafetyManager, order_currency,
     _STORE_ERRORS, _guard_store,
 )
 
@@ -22,7 +30,7 @@ class AppContext:
     client: Any  # TossInvestClient or compatible
     paper: PaperBroker
     safety: SafetyManager
-    audit: AuditLog
+    audit: AuditLog | RedisAuditSink
     now_kst: Callable[[], datetime] = lambda: datetime.now(_KST)
 
     @property
@@ -32,6 +40,37 @@ class AppContext:
     @property
     def is_live(self) -> bool:
         return self.config.is_live
+
+    def require_write(self) -> None:
+        # Keep the same boundary for callers using the Python functions directly.
+        if not (self.use_paper or (self.is_live and self.config.allow_live)):
+            raise GuardrailError("read-only", "orders are disabled in this mode")
+
+    def preview(self, spec: OrderSpec, tool: str, **fields) -> str:
+        self.require_write()
+        is_open, enforce = _hours_for_spec(self, spec)
+        self.safety.check_guardrails(spec, is_market_open=is_open, enforce_hours=enforce,
+                                     prev_notional=spec.prev_notional)
+        token = self.safety.issue_token(spec)
+        decision = "previewed" if spec.modify_order_id is None else "modify_previewed"
+        try:
+            _guard_store(lambda: self.audit.record({
+                "tool": tool, "mode": self.config.mode, "decision": decision, "kind": spec.kind,
+                "symbol": spec.symbol, "side": spec.side, "currency": spec.currency,
+                "notional": spec.notional, "clientOrderId": spec.client_order_id, **fields,
+            }))
+        except GuardrailError:
+            with suppress(GuardrailError):
+                self.safety.commit(token)  # discard the unreturned token
+            raise
+        return token
+
+    def record_success(self, result: dict, event: dict) -> dict:
+        try:
+            self.audit.record({**event, "mode": self.config.mode})
+        except _STORE_ERRORS as exc:
+            return {**result, "warning": f"executed, but recording it failed: {exc}"}
+        return result
 
 
 def _paper_order_dict(o: PaperOrder) -> dict:
@@ -99,14 +138,17 @@ BUYING_POWER_CURRENCIES = ("KRW", "USD")
 
 
 def _buying_power_item(app: AppContext, currency: str) -> dict:
-    if app.use_paper:
-        return {"currency": currency, "cashBuyingPower": str(app.paper.buying_power(currency))}
     bp = app.client.get_buying_power(currency)
     return {"currency": bp.currency, "cashBuyingPower": str(bp.cash_buying_power)}
 
 
 def get_buying_power(app: AppContext, currency: str | None = None) -> dict:
     currencies = (currency,) if currency else BUYING_POWER_CURRENCIES
+    if app.use_paper:
+        cash = app.paper.balances().cash
+        return {"buyingPower": [
+            {"currency": c, "cashBuyingPower": str(cash.get(c, "0"))} for c in currencies
+        ]}
     return {"buyingPower": [_buying_power_item(app, c) for c in currencies]}
 
 
@@ -132,13 +174,6 @@ def get_order(app: AppContext, order_id: str) -> dict:
 
 # --- write tools (readiness, preview -> place, modify/cancel) ---
 
-from http import HTTPStatus  # noqa: E402
-
-from pytossinvest.errors import SendDeadlineError, TossInvestError  # noqa: E402
-from pytossinvest.money import to_decimal  # noqa: E402
-from . import market_hours  # noqa: E402
-
-
 # 4xx codes that do not settle whether this clientOrderId executed:
 # - request-in-progress: the same clientOrderId is still being processed (an attempt that timed
 #   out here, typically) and may yet go through;
@@ -158,15 +193,17 @@ def _is_rejection(app: AppContext, e: Exception, attempt: Attempt) -> bool:
     A paper fill is local, so a first attempt that fails did not fill, unless the paper store
     itself failed: with the state in redis the fill may have been saved before the error.
 
-    Live, only a Toss 4xx is certain: a timeout, dropped connection or 5xx may have filled, so
+    Once sent, only a Toss 4xx is certain: a timeout, dropped connection or 5xx may have filled, so
     the reservation stays (a retry with the same token reuses it via the clientOrderId dedup
     key, a fresh preview counts on top of it)."""
     if attempt is Attempt.RETRY:
         return False
     if app.use_paper:
         return not isinstance(e, _STORE_ERRORS)
-    if isinstance(e, SendDeadlineError):
-        return True  # the SDK stopped before sending; what it had sent before was refused
+    if isinstance(e, (SendDeadlineError, ConfirmationError, OAuthError)):
+        # OAuthError is specific to token issuance. The order was never sent,
+        # or the SDK was refreshing after an explicit 401 refusing that send.
+        return True
     if not isinstance(e, TossInvestError) or e.code in _UNSETTLED_CODES:
         return False
     # Only a 4xx is a refusal. The SDK also raises for a 200 it could not read, and a 200
@@ -175,39 +212,69 @@ def _is_rejection(app: AppContext, e: Exception, attempt: Attempt) -> bool:
     return status is not None and HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
 
 
-def _reserve(app: AppContext, tool: str, spec, over_cap: str) -> Attempt:
+@dataclass(frozen=True)
+class _Reservation:
+    day: str
+    attempt: Attempt
+    spec: OrderSpec
+    fill_price: str | None
+
+
+def _reserve(app: AppContext, tool: str, spec: OrderSpec, token: str) -> _Reservation:
     """Count spec's charge, then log it, before anything is sent. The log line is what a
     restart restores the reservation from (memory backend), so it comes first: a call whose
     outcome never gets logged, because it is unknown or the process died, still counts."""
-    attempt = app.safety.attempt(spec)
-    if not app.safety.reserve(spec):
-        raise GuardrailError("daily-limit", over_cap)
+    candidate, fill_price = _execution_quote(app, spec)
+    is_open, enforce = _hours_for_spec(app, spec)
+    day = app.safety.spend_day()
+    attempt = app.safety.attempt(spec, day=day)
+    app.safety.check_guardrails(
+        candidate, is_market_open=is_open, enforce_hours=enforce,
+        check_daily=spec.modify_order_id is not None, prev_notional=spec.prev_notional, attempt=attempt,
+    )
+    if candidate.notional != spec.notional:
+        if attempt is Attempt.FIRST:
+            # A timeout must leave a retry with the exact same reservation.
+            app.safety.update_estimate(token, candidate)
+            spec = candidate
+        elif candidate.notional > spec.notional:
+            raise GuardrailError(
+                "market-price-changed",
+                "an earlier attempt may have filled and the new estimate exceeds its reservation; "
+                "check list_orders before previewing again",
+            )
+    if not app.safety.reserve(spec, day=day):
+        raise GuardrailError("daily-limit", "this order would push today's total over the cap")
+    held = _Reservation(day, attempt, spec, fill_price)
     try:
         _guard_store(lambda: app.audit.record({
-            "tool": tool, "mode": app.config.mode, "decision": "reserved",
+            "tool": tool, "mode": app.config.mode, "decision": "reserved", "spendDay": day,
             "clientOrderId": spec.client_order_id, "currency": spec.currency,
             "notional": app.safety.spend_delta(spec),
-        }))
-    except GuardrailError:
-        if attempt is Attempt.FIRST:
-            app.safety.release(spec)  # nothing was sent
+        }), error_type=ConfirmationError)
+    except ConfirmationError as exc:
+        # The line may already be visible if fsync failed. A restart needs
+        # the release just as much as the in-memory counter does.
+        _settle_failure(app, held, exc, {"tool": tool})
         raise
-    return attempt
+    return held
 
 
-def _settle_failure(app: AppContext, spec, e: Exception, attempt: Attempt, event: dict) -> None:
+def _settle_failure(app: AppContext, held: _Reservation, e: Exception, event: dict) -> None:
     """Release the reservation only for a certain rejection, and log the failure. Both steps
     are best effort: the caller re-raises the real error, which a store failure here must not
     replace. A reservation that could not be released simply stays counted."""
+    spec = held.spec
     reservation = "kept"
-    if _is_rejection(app, e, attempt):
+    if _is_rejection(app, e, held.attempt):
         try:
-            app.safety.release(spec)
+            app.safety.release(spec, day=held.day)
             reservation = "released"
         except GuardrailError:
             pass
     try:
-        app.audit.record({**event, "mode": app.config.mode, "decision": "error", "error": str(e),
+        app.audit.record({**event, "mode": app.config.mode, "decision": "error", "spendDay": held.day,
+                          "error": getattr(e, "code", type(e).__name__),
                           "clientOrderId": spec.client_order_id, "reservation": reservation})
     except _STORE_ERRORS:
         pass
@@ -228,10 +295,9 @@ def _settle_success(app: AppContext, confirmation_token: str, result: dict, even
     already counted and logged, so the daily limit loses nothing."""
     try:
         app.safety.commit(confirmation_token)
-        app.audit.record({**event, "mode": app.config.mode})
-    except (GuardrailError, *_STORE_ERRORS) as e:
+    except GuardrailError as e:
         return {**result, "warning": f"executed, but recording it failed: {e}"}
-    return result
+    return app.record_success(result, event)
 
 
 def _country_for_order(symbol: str, currency: "str | None") -> str:
@@ -250,20 +316,41 @@ def _market_gate(app: AppContext, symbol: str,
     return market_hours.is_market_open(cal, app.now_kst(), country), True
 
 
-def _ref_price(app: AppContext, symbol: str) -> "str | None":
-    prices = app.client.get_prices([symbol])
-    return str(prices[0].last_price) if prices else None
+def _hours_for_spec(app: AppContext, spec: OrderSpec) -> tuple[bool, bool]:
+    if spec.kind == CONDITIONAL_KIND:
+        return True, False  # a registration is allowed at any hour
+    return _market_gate(app, spec.symbol, spec.currency)
+
+
+def _execution_quote(app: AppContext, spec: OrderSpec) -> tuple[OrderSpec, str | None]:
+    if spec.kind == CONDITIONAL_KIND or spec.order_type != "MARKET":
+        return spec, spec.price
+    if app.is_live and spec.order_amount is not None:
+        return spec, None  # the broker calculates the quantity for a fixed dollar amount
+
+    last, currency = _price_and_currency(app, spec.symbol)
+    if last is None or to_decimal(last) <= 0:
+        if app.use_paper:
+            raise PaperError(f"no reference price available for MARKET fill of {spec.symbol}; retry")
+        raise GuardrailError("quote-unavailable", "MARKET needs a positive current quote")
+    if currency and order_currency(spec.symbol, currency) != spec.currency:
+        raise GuardrailError("quote-mismatch", "quote currency changed since preview")
+    if spec.quantity is not None:
+        spec = replace(spec, notional=product(last, spec.quantity))
+    return spec, last
 
 
 def _price_and_currency(app: AppContext, symbol: str) -> "tuple[str | None, str | None]":
     """One get_prices call -> (last_price, currency). Tolerates failure for graceful fallback."""
     try:
         prices = app.client.get_prices([symbol])
-    except Exception:
+    except (TossInvestError, httpx.HTTPError, OSError, RuntimeError):
         return None, None
     if not prices:
         return None, None
     p = prices[0]
+    if len(prices) != 1 or p.symbol.strip().upper() != symbol.strip().upper():
+        raise GuardrailError("quote-mismatch", "quote did not match the requested symbol")
     last = str(p.last_price) if p.last_price is not None else None
     cur = (p.currency or "").strip() or None
     return last, cur
@@ -276,10 +363,12 @@ def get_order_readiness(app: AppContext, symbol: str, side: str = "BUY",
         _, currency = _price_and_currency(app, symbol)
     currency = order_currency(symbol, currency)
     if app.use_paper:
+        state = app.paper.balances()
+        position = state.positions.get(symbol)
         return {
             "currency": currency,
-            "buyingPower": str(app.paper.buying_power(currency)),
-            "sellableQuantity": str(app.paper.sellable_quantity(symbol)),
+            "buyingPower": str(state.cash.get(currency, "0")),
+            "sellableQuantity": str(position.quantity) if position else "0",
             "commissions": [],
         }
     bp = app.client.get_buying_power(currency)
@@ -294,6 +383,7 @@ def preview_order(app: AppContext, *, symbol: str, side: str, order_type: str,
                   quantity: "str | None" = None, price: "str | None" = None,
                   order_amount: "str | None" = None, time_in_force: str = "DAY",
                   confirm_high_value_order: bool = False) -> dict:
+    app.require_write()
     last, currency = _price_and_currency(app, symbol)
     ref = last if (order_type == "MARKET" and order_amount is None) else None
     spec = app.safety.build_spec(
@@ -301,14 +391,7 @@ def preview_order(app: AppContext, *, symbol: str, side: str, order_type: str,
         order_amount=order_amount, time_in_force=time_in_force,
         confirm_high_value_order=confirm_high_value_order, ref_price=ref, currency=currency,
     )
-    is_open, enforce = _market_gate(app, symbol, spec.currency)
-    app.safety.check_guardrails(spec, is_market_open=is_open, enforce_hours=enforce)
-    token = app.safety.issue_token(spec)
-    app.audit.record({
-        "tool": "preview_order", "mode": app.config.mode, "decision": "previewed",
-        "symbol": symbol, "side": side, "notional": spec.notional,
-        "clientOrderId": spec.client_order_id, "token": token,
-    })
+    token = app.preview(spec, "preview_order")
     return {
         "confirmationToken": token,
         "clientOrderId": spec.client_order_id,
@@ -322,6 +405,7 @@ def preview_order(app: AppContext, *, symbol: str, side: str, order_type: str,
 
 
 def place_order(app: AppContext, *, confirmation_token: str) -> dict:
+    app.require_write()
     with app.safety.executing(confirmation_token):  # one call per token at a time
         return _place_order(app, confirmation_token)
 
@@ -330,32 +414,18 @@ def _place_order(app: AppContext, confirmation_token: str) -> dict:
     spec = app.safety.consume(confirmation_token)  # validates exists + not expired
     if spec.modify_order_id is not None:  # it reserves only a delta; placing with it dodges the cap
         raise GuardrailError("wrong-token", "this token is from a modify preview; use modify_order")
-    # re-check non-daily guardrails (per-order/high-value/hard-ceiling/deny-allow); daily handled by reserve
-    app.safety.check_guardrails(spec, is_market_open=True, enforce_hours=False, check_daily=False)
-    attempt = _reserve(app, "place_order", spec,
-                       "this order would push today's total over the cap")
+    held = _reserve(app, "place_order", spec, confirmation_token)
+    spec = held.spec
     try:
+        send_within = app.safety.send_within(confirmation_token)
         if spec.kind == CONDITIONAL_KIND:
             from .conditional import execute_place
-            result = execute_place(app, spec, app.safety.send_within(confirmation_token))
+            result = execute_place(app, spec, send_within)
         elif app.use_paper:
-            if spec.price is not None:
-                fill_price = spec.price
-                qty = spec.quantity
-            else:
-                from .paper import PaperError
-                fill_price = _ref_price(app, spec.symbol)
-                if not fill_price or to_decimal(fill_price) <= 0:
-                    raise PaperError(
-                        f"no reference price available for MARKET fill of {spec.symbol}; retry"
-                    )
-                if spec.quantity is not None:
-                    qty = spec.quantity
-                else:  # US amount-based: qty = amount / price
-                    qty = str(to_decimal(spec.order_amount) / to_decimal(fill_price))
             order = app.paper.place(
                 symbol=spec.symbol, side=spec.side, order_type=spec.order_type,
-                fill_price=fill_price, quantity=qty, currency=spec.currency,
+                fill_price=held.fill_price, quantity=spec.quantity, currency=spec.currency,
+                order_amount=spec.order_amount,
                 client_order_id=spec.client_order_id,
             )
             result = _paper_order_dict(order)
@@ -365,17 +435,17 @@ def _place_order(app: AppContext, confirmation_token: str) -> dict:
                 quantity=spec.quantity, price=spec.price, order_amount=spec.order_amount,
                 time_in_force=spec.time_in_force, client_order_id=spec.client_order_id,
                 confirm_high_value_order=spec.confirm_high_value_order,
-                send_within=app.safety.send_within(confirmation_token),
+                send_within=send_within,
             )
             result = {"orderId": resp.order_id, "clientOrderId": resp.client_order_id}
     except Exception as e:
-        _settle_failure(app, spec, e, attempt, {"tool": "place_order"})
+        _settle_failure(app, held, e, {"tool": "place_order"})
         if isinstance(e, SendDeadlineError):
             raise GuardrailError("send-deadline-exceeded", _TOO_LATE_TO_SEND) from e
         raise  # token NOT committed -> idempotent retry reuses same clientOrderId
 
     return _settle_success(app, confirmation_token, result, {
-        "tool": "place_order", "decision": "placed", "kind": spec.kind,
+        "tool": "place_order", "decision": "placed", "kind": spec.kind, "spendDay": held.day,
         "result": result, "clientOrderId": spec.client_order_id,
         "currency": spec.currency, "notional": spec.notional,
     })
@@ -384,35 +454,30 @@ def _place_order(app: AppContext, confirmation_token: str) -> dict:
 def preview_modify(app: AppContext, order_id: str, *, order_type: str,
                    price: "str | None" = None, quantity: "str | None" = None,
                    confirm_high_value_order: bool = False) -> dict:
+    app.require_write()
     if app.use_paper:
-        from .paper import PaperError
         raise PaperError("paper mode fills orders immediately; modify is live-only")
     original = app.client.get_order(order_id)
     symbol = original.get("symbol")
     side = original.get("side")
-    merged_price = price if price is not None else original.get("price")
+    merged_price = original.get("price") if order_type == "LIMIT" and price is None else price
     merged_qty = quantity if quantity is not None else original.get("quantity")
-    _, currency = _price_and_currency(app, symbol)
+    last, currency = _price_and_currency(app, symbol)
+    currency = order_currency(symbol, currency or original.get("currency"))
+    if currency == "USD" and quantity is not None:
+        raise GuardrailError("invalid-order-params", "US orders do not support quantity changes")
     spec = app.safety.build_spec(
         symbol=symbol, side=side, order_type=order_type,
-        quantity=merged_qty, price=merged_price,
+        quantity=merged_qty, price=merged_price, ref_price=last,
         confirm_high_value_order=confirm_high_value_order, modify_order_id=order_id,
         currency=currency,
     )
     orig_price = original.get("price")
     orig_qty = original.get("quantity")
     if orig_price is not None and orig_qty is not None:
-        spec.prev_notional = to_decimal(orig_price) * to_decimal(orig_qty)
-    is_open, enforce = _market_gate(app, symbol, spec.currency)
-    app.safety.check_guardrails(spec, is_market_open=is_open, enforce_hours=enforce,
-                                check_daily=True, prev_notional=spec.prev_notional)
-    token = app.safety.issue_token(spec)
-    app.audit.record({
-        "tool": "preview_modify", "mode": app.config.mode, "decision": "modify_previewed",
-        "orderId": order_id, "previousStatus": original.get("status"),
-        "symbol": symbol, "side": side, "notional": spec.notional, "currency": spec.currency,
-        "clientOrderId": spec.client_order_id, "token": token,
-    })
+        spec.prev_notional = product(orig_price, orig_qty)
+    token = app.preview(spec, "preview_modify", orderId=order_id,
+                        previousStatus=original.get("status"))
     return {
         "confirmationToken": token,
         "orderId": order_id,
@@ -426,6 +491,9 @@ def preview_modify(app: AppContext, order_id: str, *, order_type: str,
 
 
 def modify_order(app: AppContext, *, confirmation_token: str) -> dict:
+    app.require_write()
+    if app.use_paper:
+        raise PaperError("paper mode fills orders immediately; modify is live-only")
     with app.safety.executing(confirmation_token):  # one call per token at a time
         return _modify_order(app, confirmation_token)
 
@@ -434,27 +502,26 @@ def _modify_order(app: AppContext, confirmation_token: str) -> dict:
     spec = app.safety.consume(confirmation_token)  # validates exists + not expired
     if spec.modify_order_id is None:
         raise GuardrailError("wrong-token", "this token is from an order preview; use place_order")
-    # re-check non-daily guardrails; daily handled by reserve (reserve uses signed delta via prev_notional)
-    app.safety.check_guardrails(spec, is_market_open=True, enforce_hours=False, check_daily=False)
-    attempt = _reserve(app, "modify_order", spec,
-                       "this modify would push today's total over the cap")
+    held = _reserve(app, "modify_order", spec, confirmation_token)
+    spec = held.spec
     try:
+        app.safety.consume(confirmation_token)  # recheck TTL after all pre-send I/O
         if spec.kind == CONDITIONAL_KIND:
             from .conditional import execute_modify
             result = execute_modify(app, spec)
         else:
             result = app.client.modify_order(
                 spec.modify_order_id, order_type=spec.order_type,
-                price=spec.price, quantity=spec.quantity,
+                price=spec.price, quantity=spec.quantity if spec.currency == "KRW" else None,
                 confirm_high_value_order=spec.confirm_high_value_order,
             )
     except Exception as e:
-        _settle_failure(app, spec, e, attempt,
+        _settle_failure(app, held, e,
                         {"tool": "modify_order", "orderId": spec.modify_order_id})
         raise
 
     return _settle_success(app, confirmation_token, result, {
-        "tool": "modify_order", "decision": "modified", "kind": spec.kind,
+        "tool": "modify_order", "decision": "modified", "kind": spec.kind, "spendDay": held.day,
         "orderId": spec.modify_order_id, "result": result,
         "clientOrderId": spec.client_order_id,
         "notional": app.safety.spend_delta(spec), "currency": spec.currency,
@@ -462,13 +529,13 @@ def _modify_order(app: AppContext, confirmation_token: str) -> dict:
 
 
 def cancel_order(app: AppContext, order_id: str) -> dict:
+    app.require_write()
     if app.use_paper:
-        from .paper import PaperError
         raise PaperError("paper mode fills orders immediately; cancel is live-only")
     previous = app.client.get_order(order_id)
     app.safety.check_symbol(previous["symbol"])
     result = app.client.cancel_order(order_id)
-    app.audit.record({"tool": "cancel_order", "mode": app.config.mode,
-                      "decision": "canceled", "orderId": order_id,
-                      "previousStatus": previous.get("status"), "result": result})
-    return result
+    return app.record_success(result, {
+        "tool": "cancel_order", "decision": "canceled", "orderId": order_id,
+        "previousStatus": previous.get("status"), "result": result,
+    })

@@ -280,3 +280,27 @@ def test_a_dead_token_stuck_in_the_cache_is_never_adopted_again():
     mgr.invalidate("tok-2")  # revoked by another process doing the same
 
     assert mgr.get_token() == "tok-3"
+
+
+@pytest.mark.parametrize("token, ttl", [
+    ("", 10), (["wrong"], 10), (None, 10), ("bad\nvalue", 10),
+    ("ok", True), ("ok", "NaN"), ("ok", "Infinity"), ("ok", -1), ("ok", 0),
+])
+def test_invalid_oauth_values_are_never_cached(respx_mock, token, ttl):
+    route = respx_mock.post(f"{BASE}/oauth2/token").mock(side_effect=[
+        httpx.Response(200, json={"access_token": token, "expires_in": ttl}),
+        httpx.Response(200, json={"access_token": "valid", "expires_in": 3600}),
+    ])
+    mgr, http = _mgr(FakeClock())
+    with http:
+        with pytest.raises(OAuthError, match="invalid-response"):
+            mgr.get_token()
+        assert mgr.get_token() == "valid"
+    assert route.call_count == 2
+
+
+def test_missing_credentials_never_contact_oauth(respx_mock):
+    with httpx.Client(base_url=BASE) as http:
+        with pytest.raises(OAuthError, match="missing-credentials"):
+            TokenManager("", "", http=http).get_token()
+    assert not respx_mock.calls
