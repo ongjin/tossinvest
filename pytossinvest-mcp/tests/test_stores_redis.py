@@ -200,3 +200,10 @@ def test_release_does_not_lose_a_reservation_made_between_its_read_and_write(r, 
     ours.release("d", "KRW", Decimal("300"), "ours")
 
     assert ours.current("d", "KRW") == Decimal("600")  # theirs stands, ours is gone
+
+
+def test_unused_confirmation_is_collected_by_end_of_idempotency_window(r):
+    from pytossinvest_mcp.config import IDEMPOTENCY_WINDOW_SEC
+    store = RedisTokenStore(r)
+    store.put("unused", _spec(), expires_at=1120.0, issued_at=1000.0)
+    assert 120 <= r.ttl("tok:unused") <= IDEMPOTENCY_WINDOW_SEC

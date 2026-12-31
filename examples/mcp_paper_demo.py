@@ -22,7 +22,7 @@ import os
 import tempfile
 import time
 import uuid
-from datetime import date, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from pytossinvest.models import Price
@@ -54,13 +54,13 @@ class PriceFeed:
             {"symbol": s, "lastPrice": "70000", "currency": "KRW"}) for s in symbols]
 
 
-def build_app() -> AppContext:
+def build_app(directory: str) -> AppContext:
     """conftest.make_app 과 같은 와이어링을, pytest 없이 실시계로."""
     settings = Settings(_env_file=None, mode="paper", paper_starting_cash=STARTING_CASH)
     safety = SafetyManager(
         settings,
         now=time.time,                            # 토큰 TTL 용 (실시계)
-        today=date.today,                         # 일일 누적 리셋 기준
+        today=lambda: datetime.now(KST).date(),                         # 일일 누적 리셋 기준
         gen_id=lambda: "demo-" + uuid.uuid4().hex[:8],
         token_store=MemoryTokenStore(),
         spend_store=MemorySpendStore(),
@@ -70,7 +70,7 @@ def build_app() -> AppContext:
         MemoryPaperStore(starting_cash=STARTING_CASH),
         next_id=lambda: f"paper-{next(counter)}",
     )
-    audit_path = os.path.join(tempfile.mkdtemp(), "audit.log")
+    audit_path = os.path.join(directory, "audit.log")
     return AppContext(
         config=settings, client=PriceFeed(), paper=paper, safety=safety,
         audit=AuditLog(audit_path), now_kst=lambda: datetime.now(KST),
@@ -78,7 +78,11 @@ def build_app() -> AppContext:
 
 
 def main() -> None:
-    app = build_app()
+    with tempfile.TemporaryDirectory() as directory:
+        run_demo(build_app(directory))
+
+
+def run_demo(app: AppContext) -> None:
 
     print("── 0) 주문 전 점검 (paper 포트폴리오) ──")
     readiness = get_order_readiness(app, "005930")
@@ -95,7 +99,7 @@ def main() -> None:
     print("── 2) 정상 주문: preview → place 2단계 체결 ──")
     pv = preview_order(app, symbol="005930", side="BUY", order_type="LIMIT",
                        quantity="10", price="70000")  # 700,000원 (한도 내)
-    print("  preview: 예상비용", pv["estimatedNotional"], "원, token=", pv["confirmationToken"][:16], "…")
+    print("  예상비용", pv["estimatedNotional"], "원, 확인 유효시간", pv["expiresInSec"], "초")
     out = place_order(app, confirmation_token=pv["confirmationToken"])
     print("  place:", out["status"], "| 체결 후 매수여력:", app.paper.buying_power("KRW"), "원\n")
 

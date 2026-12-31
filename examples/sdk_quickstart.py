@@ -53,7 +53,7 @@ def demo_real_usage() -> None:
     with TossInvestClient(client_id=client_id, client_secret=client_secret) as c:
         # 계좌 — 첫 호출 시 accountSeq 자동 캐싱 (계좌 헤더용)
         accounts = c.get_accounts()
-        print("  accounts:", accounts)
+        print(f"  조회된 계좌 {len(accounts)}개")
 
         # 시세 — 계좌 컨텍스트 불필요. last_price 는 Decimal (절대 float 아님)
         prices = c.get_prices(["005930"])

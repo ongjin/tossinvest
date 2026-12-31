@@ -219,3 +219,46 @@ def test_market_data_params_advertise_enums(tmp_path):
         "investor", "program", "short_selling", "credit", "lending"]
     assert _props(mcp, "get_indicator_history")["view"]["enum"] == ["candles", "investor_trading"]
     assert _props(mcp, "get_rankings")["count"]["default"] == 20
+
+
+@pytest.mark.parametrize("other", [
+    {"mode": "live", "allow_live": True}, {"client_id": "other"}, {"account_seq": 2},
+    {"base_url": "https://broker.example.test"},
+])
+def test_redis_confirmations_scoped_to_the_preview_context(monkeypatch, other):
+    import pytossinvest_mcp.server as server
+    from pytossinvest_mcp import tools
+    from pytossinvest_mcp.safety import GuardrailError
+    r = pytest.importorskip("fakeredis").FakeStrictRedis(decode_responses=True)
+    monkeypatch.setattr(server, "_redis_from_url", lambda url: r)
+
+    def instance(**kwargs):
+        cfg = Settings(_env_file=None, state_backend="redis", redis_url="redis://x",
+                       enforce_market_hours=False, **kwargs)
+        return build_app_context(cfg, client=FakeClient())
+
+    preview = tools.preview_order(instance(), symbol="005930", side="BUY", order_type="LIMIT",
+                                  quantity="1", price="100")
+    token = preview["confirmationToken"]
+    target = instance(**other)
+    with pytest.raises(GuardrailError, match="invalid-confirmation"):
+        tools.place_order(target, confirmation_token=token)
+    assert not target.client.place_payloads
+    assert token not in str(r.keys()) and token not in str(r.xrange("audit"))
+    assert tools.place_order(instance(), confirmation_token=token)["status"] == "FILLED"
+
+
+def test_redis_boot_does_not_read_the_audit_stream(monkeypatch):
+    import pytossinvest_mcp.server as server
+    fakeredis = pytest.importorskip("fakeredis")
+
+    class CounterOnly(fakeredis.FakeStrictRedis):
+        def xrange(self, *args, **kwargs):
+            raise AssertionError("startup should use the durable spend counters")
+
+    r = CounterOnly(decode_responses=True)
+    monkeypatch.setattr(server, "_redis_from_url", lambda url: r)
+    cfg = Settings(_env_file=None, state_backend="redis", redis_url="redis://x")
+    r.set("spend:2026-12-30:USD", "120")
+    app = build_app_context(cfg, client=FakeClient())
+    assert app.safety.spend_store.current("2026-12-30", "USD") == Decimal("120")

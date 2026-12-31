@@ -339,3 +339,15 @@ def test_guardrails_reject_old_unrecognized_currency():
     spec.currency = "EUR"  # a token persisted before currency validation
     with pytest.raises(GuardrailError, match="unsupported-currency"):
         _ok(mgr, spec)
+
+
+@pytest.mark.parametrize("value", ["1e9", "1_0", "1" * 31])
+def test_invalid_wire_decimal_rejected_before_token(value):
+    with pytest.raises(GuardrailError, match="invalid-order-value"):
+        _spec(_mgr(), price=value)
+
+
+def test_krw_hard_ceiling_is_exclusive():
+    m = _mgr(max_order_amount="5000000000", daily_order_limit="5000000000")
+    with pytest.raises(GuardrailError, match="max-order-exceeded"):
+        _ok(m, _spec(m, price="100000", quantity="30000", confirm_high_value_order=True))

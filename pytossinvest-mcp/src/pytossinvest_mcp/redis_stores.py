@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import uuid
 from decimal import Decimal
 
 from pytossinvest.money import to_decimal
 
-from .paper import PaperState, Position, PaperOrder, _as_cash_dict
-from .safety import CONDITIONAL_KIND, ORDER_KIND, OrderSpec
+from .amounts import add, subtract
+from .config import IDEMPOTENCY_WINDOW_SEC
+from .paper import Fill, PaperError, PaperState, Position, PaperOrder, _as_cash_dict
+from .safety import CONDITIONAL_KIND, ORDER_KIND, OrderSpec, order_currency
 
 
 def _spec_to_dict(spec: OrderSpec) -> dict:
@@ -61,14 +65,24 @@ class RedisTokenStore:
     # Conditional tokens get their own key space: a pre-conditional build sharing this redis only
     # reads the ordinary prefix, and would otherwise run a conditional spec as a plain order.
     def __init__(self, client, *, prefix: str = "tok:", conditional_prefix: str = "ctok:",
-                 claim_prefix: str = "claim:", grace_sec: int = 86400):
+                 claim_prefix: str = "claim:", grace_sec: int = IDEMPOTENCY_WINDOW_SEC,
+                 scope: tuple | None = None):
         self._r = client
+        self._scope = scope
         self._prefixes = {ORDER_KIND: prefix, CONDITIONAL_KIND: conditional_prefix}
         self._claim_prefix = claim_prefix
         self._grace = grace_sec  # physical TTL; code checks expires_at for logical expiry
 
+    def _key(self, prefix: str, token: str) -> str:
+        if self._scope is None:
+            return prefix + token
+        # An instance must never execute a paper preview on a live account. Keep
+        # scoped keys outside older builds' namespaces and raw tokens out of Redis.
+        value = json.dumps([*self._scope, token]).encode()
+        return "v2:" + prefix + hashlib.sha256(value).hexdigest()
+
     def _keys(self, token: str) -> list[str]:
-        return [f"{p}{token}" for p in self._prefixes.values()]
+        return [self._key(p, token) for p in self._prefixes.values()]
 
     def put(self, token: str, spec: OrderSpec, *, expires_at: float, issued_at: float) -> None:
         payload = json.dumps({
@@ -76,10 +90,10 @@ class RedisTokenStore:
             "expires_at": expires_at,
             "issued_at": issued_at,
         })
-        self._r.set(f"{self._prefixes[spec.kind]}{token}", payload, ex=self._grace)
+        self._r.set(self._key(self._prefixes[spec.kind], token), payload, ex=self._grace)
 
     def get(self, token: str):
-        raw = next((v for v in (self._r.get(k) for k in self._keys(token)) if v is not None), None)
+        raw = next((v for v in self._r.mget(self._keys(token)) if v is not None), None)
         if raw is None:
             return None
         d = json.loads(raw)
@@ -89,10 +103,10 @@ class RedisTokenStore:
         self._r.delete(*self._keys(token))
 
     def claim(self, token: str) -> bool:
-        return bool(self._r.set(f"{self._claim_prefix}{token}", "1", nx=True, ex=CLAIM_TTL_SEC))
+        return bool(self._r.set(self._key(self._claim_prefix, token), "1", nx=True, ex=CLAIM_TTL_SEC))
 
     def unclaim(self, token: str) -> None:
-        self._r.delete(f"{self._claim_prefix}{token}")
+        self._r.delete(self._key(self._claim_prefix, token))
 
 
 class RedisSpendStore:
@@ -119,10 +133,11 @@ class RedisSpendStore:
             if pipe.sismember(reserved_key, dedup_key):
                 return True
             cur = to_decimal(pipe.get(spend_key) or "0")
-            if cur + delta > cap:
+            total = add(cur, delta)
+            if total > cap:
                 return False
             # floored: a downsize of an order never counted here must not bank credit under the cap
-            new = max(Decimal("0"), cur + delta)
+            new = max(Decimal("0"), total)
             pipe.multi()
             pipe.set(spend_key, str(new), ex=self._ttl)
             pipe.sadd(reserved_key, dedup_key)
@@ -138,7 +153,7 @@ class RedisSpendStore:
             if not pipe.sismember(reserved_key, dedup_key):
                 return
             cur = to_decimal(pipe.get(spend_key) or "0")
-            new = max(Decimal("0"), cur - delta)
+            new = max(Decimal("0"), subtract(cur, delta))
             pipe.multi()
             pipe.srem(reserved_key, dedup_key)
             pipe.set(spend_key, str(new), ex=self._ttl)
@@ -156,6 +171,24 @@ class RedisSpendStore:
         return None
 
 
+def _order_dict(order: PaperOrder) -> dict:
+    return {
+        "order_id": order.order_id, "symbol": order.symbol, "side": order.side,
+        "order_type": order.order_type, "quantity": str(order.quantity),
+        "price": str(order.price), "status": order.status,
+        "client_order_id": order.client_order_id,
+    }
+
+
+def _parse_order(row: dict) -> PaperOrder:
+    return PaperOrder(
+        order_id=row["order_id"], symbol=row["symbol"], side=row["side"],
+        order_type=row["order_type"], quantity=to_decimal(row["quantity"]),
+        price=to_decimal(row["price"]), status=row["status"],
+        client_order_id=row.get("client_order_id"),
+    )
+
+
 def _paper_state_to_dict(state: PaperState) -> dict:
     return {
         "cash": {cur: str(amt) for cur, amt in state.cash.items()},
@@ -166,13 +199,7 @@ def _paper_state_to_dict(state: PaperState) -> dict:
                 "currency": p.currency}
             for s, p in state.positions.items()
         },
-        "orders": [
-            {"order_id": o.order_id, "symbol": o.symbol, "side": o.side,
-             "order_type": o.order_type, "quantity": str(o.quantity),
-             "price": str(o.price), "status": o.status,
-             "client_order_id": o.client_order_id}
-            for o in state.orders
-        ],
+        "orders": [_order_dict(order) for order in state.orders],
     }
 
 
@@ -185,7 +212,7 @@ def _paper_state_from_dict(d: dict) -> PaperState:
                 else {"KRW": to_decimal(raw_pnl)})
     positions = {}
     for s, p in d["positions"].items():
-        cur = p.get("currency") or ("USD" if s.isalpha() else "KRW")  # legacy infer
+        cur = p.get("currency") or order_currency(s)
         positions[s] = Position(quantity=to_decimal(p["quantity"]),
                                 avg_price=to_decimal(p["avg_price"]), currency=cur)
     return PaperState(
@@ -193,36 +220,163 @@ def _paper_state_from_dict(d: dict) -> PaperState:
         realized_pnl=realized,
         counter=d["counter"],
         positions=positions,
-        orders=[
-            PaperOrder(
-                order_id=o["order_id"], symbol=o["symbol"], side=o["side"],
-                order_type=o["order_type"], quantity=to_decimal(o["quantity"]),
-                price=to_decimal(o["price"]), status=o["status"],
-                client_order_id=o["client_order_id"],
-            )
-            for o in d["orders"]
-        ],
+        orders=[_parse_order(row) for row in d["orders"]],
+    )
+
+
+_STATE = "state"
+_ORDER = "order:"
+_CLIENT = "client:"
+
+
+def _text(value: bytes | str) -> str:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+def _index_order(fields: dict, order: PaperOrder, sequence: int) -> None:
+    key = _ORDER + order.order_id
+    if key in fields:
+        raise PaperError("duplicate paper order ID")
+    # The hash field already contains the order ID. Keep the other immutable
+    # fields in a fixed order so every fill needn't repeat the JSON property names.
+    fields[key] = json.dumps([
+        sequence, order.symbol, order.side, order.order_type, str(order.quantity),
+        str(order.price), order.status, order.client_order_id,
+    ], separators=(",", ":"))
+    if order.client_order_id is not None:
+        client = _CLIENT + order.client_order_id
+        if client in fields:
+            raise PaperError("duplicate paper client order ID")
+        fields[client] = key
+
+
+def _indexed_order(key: str, raw: str | bytes) -> tuple[int, PaperOrder]:
+    sequence, symbol, side, order_type, qty, price, status, client_id = json.loads(raw)
+    return sequence, PaperOrder(
+        key.removeprefix(_ORDER), symbol, side, order_type, to_decimal(qty),
+        to_decimal(price), status, client_id,
     )
 
 
 class RedisPaperStore:
-    def __init__(self, client, *, starting_cash, key: str = "paper", lock_timeout: float = 5.0):
+    """One watched hash. Only a history listing or format conversion loads every order."""
+
+    def __init__(self, client, *, starting_cash, key: str = "paper"):
         self._r = client
         self._key = key
         self._starting = _as_cash_dict(starting_cash)
-        self._lock_timeout = lock_timeout
 
-    def lock(self):
-        return self._r.lock(f"lock:{self._key}", timeout=self._lock_timeout,
-                            blocking_timeout=self._lock_timeout)
+    def _read(self, client, *fields: str) -> dict:
+        """Read a consistent hash snapshot. A legacy JSON string stays untouched on reads."""
+        from redis.exceptions import ResponseError
 
-    def load(self) -> PaperState:
-        raw = self._r.get(self._key)
-        if raw is None:
+        def read_hash():
+            if not fields:
+                return {_text(k): v for k, v in client.hgetall(self._key).items()}
+            values = client.hmget(self._key, fields)
+            return {k: v for k, v in zip(fields, values, strict=True) if v is not None}
+
+        try:
+            return read_hash()
+        except ResponseError as exc:
+            if "WRONGTYPE" not in str(exc):
+                raise
+        try:
+            raw = client.get(self._key)
+        except ResponseError as exc:
+            if "WRONGTYPE" not in str(exc):
+                raise
+            return read_hash()  # another instance converted the string between the reads
+        return {_STATE: raw} if raw is not None else {}
+
+    def _state(self, fields: dict) -> tuple[PaperState, int, bool]:
+        if not fields:
             return PaperState(cash=dict(self._starting), positions={}, orders=[],
                               realized_pnl={cur: Decimal("0") for cur in self._starting},
-                              counter=0)
-        return _paper_state_from_dict(json.loads(raw))
+                              counter=0), 0, False
+        if _STATE not in fields:
+            raise PaperError("missing paper account state")
+        data = json.loads(fields[_STATE])
+        legacy = "order_count" not in data
+        state = _paper_state_from_dict(data)
+        count = len(state.orders) if legacy else data["order_count"]
+        return state, count, legacy
 
-    def save(self, state: PaperState) -> None:
-        self._r.set(self._key, json.dumps(_paper_state_to_dict(state)))
+    def _load(self, client, include_orders: bool) -> PaperState:
+        fields = self._read(client) if include_orders else self._read(client, _STATE)
+        state, count, legacy = self._state(fields)
+        if not include_orders:
+            state.orders = []
+        elif not legacy:
+            rows = [_indexed_order(k, v) for k, v in fields.items() if k.startswith(_ORDER)]
+            if len(rows) != count:
+                raise PaperError("incomplete paper order history")
+            rows.sort(key=lambda row: row[0])
+            state.orders = [order for _, order in rows]
+        return state
+
+    def load(self, *, include_orders: bool = True) -> PaperState:
+        return self._load(self._r, include_orders)
+
+    def get_order(self, order_id: str) -> PaperOrder | None:
+        key = _ORDER + order_id
+        fields = self._read(self._r, key)
+        if _STATE in fields:  # legacy string
+            state, _, _ = self._state(fields)
+            return next((o for o in state.orders if o.order_id == order_id), None)
+        return _indexed_order(key, fields[key])[1] if key in fields else None
+
+    def fill(self, client_order_id: str | None, execute: Fill) -> PaperOrder:
+        # WATCH retries the whole calculation if another worker wrote a fill.
+        def step(pipe) -> PaperOrder | PaperError:
+            client = _CLIENT + client_order_id if client_order_id is not None else None
+            data = self._read(pipe, _STATE, client) if client else self._read(pipe, _STATE)
+            if not data and pipe.exists(self._key):
+                return PaperError("missing paper account state")
+            state, count, legacy = self._state(data)
+            if client and client in data:
+                raw = pipe.hget(self._key, data[client])
+                if raw is None:
+                    return PaperError("missing indexed paper order")
+                return _indexed_order(_text(data[client]), raw)[1]
+            if legacy and client:
+                for order in state.orders:
+                    if order.client_order_id == client_order_id:
+                        return order
+            order = execute(state)
+            fields = {}
+            if legacy:
+                for index, previous in enumerate(state.orders):
+                    _index_order(fields, previous, index)
+                state.orders = []
+            elif pipe.hexists(self._key, _ORDER + order.order_id):
+                # Let EXEC check WATCH first. A competing writer may have just
+                # taken this ID, in which case the transaction must retry.
+                return PaperError("duplicate paper order ID")
+            _index_order(fields, order, count)
+            fields[_STATE] = json.dumps({**_paper_state_to_dict(state), "order_count": count + 1})
+            pipe.multi()
+            if legacy:
+                # Build before replacing. Never delete the old state to make room.
+                staging = f"{self._key}:upgrade:{uuid.uuid4().hex}"
+                pipe.hset(staging, mapping=fields)
+                pipe.rename(staging, self._key)
+            else:
+                pipe.hset(self._key, mapping=fields)
+            return order
+
+        result = self._r.transaction(step, self._key, value_from_callable=True)
+        if isinstance(result, PaperError):
+            raise result
+        return result
+
+    def restore_legacy_format(self) -> None:
+        """Run with writers stopped before rolling back to a JSON-only server."""
+        def step(pipe):
+            if not pipe.exists(self._key):
+                return
+            state = self._load(pipe, include_orders=True)
+            pipe.multi()
+            pipe.set(self._key, json.dumps(_paper_state_to_dict(state)))
+
+        self._r.transaction(step, self._key)

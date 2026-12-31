@@ -45,23 +45,29 @@ HTTP 연결은 `_HTTP_LIMITS` 로 유휴 60초까지 재사용한다. httpx 기�
 - 주문 write: `place_order(*, symbol, side, order_type, quantity=None, price=None, order_amount=None, time_in_force="DAY", client_order_id=None, confirm_high_value_order=False, send_within=None)→OrderResponse`·`modify_order(order_id, *, order_type, price=None, quantity=None, confirm_high_value_order=False)`·`cancel_order(order_id)`
 - 조건주문(계좌헤더 O, `CONDITIONAL_ORDER` 5/s · 조회 `CONDITIONAL_ORDER_HISTORY` 10/s): `create_conditional_order(*, symbol, type, quantity, order_type, expire_date, first, second=None, client_order_id=None, confirm_high_value_order=False, send_within=None)`·`modify_conditional_order(id, *, type, quantity, order_type, expire_date, first, second=None, confirm_high_value_order=False)`(취소+재생성이라 **새 id** 반환)·`cancel_conditional_order(id)→None`(204)·`list_conditional_orders(status="OPEN", symbol=None, cursor=None, limit=20)`·`get_conditional_order(id)`. `first`/`second` 는 **API 형태 dict 그대로**(`orderSide`·`triggerPrice`·`orderPrice?`, 가격 문자열) — 공통 필드는 `_conditional_payload` 한 곳. 전부 dict 반환(얇은 엔드포인트).
 - `access_token()→str` — 캐시/갱신된 OAuth 토큰(스트림 핸드셰이크용 공개 접근자).
-- **실시간 스트림 `stream.py`** — `TossInvestStream(client, *, url=WS_URL, ping_interval=60)`, async 컨텍스트매니저. `__aenter__` 가 `asyncio.to_thread(client.access_token)` 로 토큰을 받아 `websockets.asyncio.client.connect(..., additional_headers={Authorization})`(websockets 는 **`[ws]` extra, `__aenter__` 안에서만 import** — 기본 설치에 안 끌려옴), keepalive 태스크가 `ping_interval` 마다 텍스트 `PING` 전송(서버는 클라 수신 180초 없으면 끊음). `subscribe(list)` = 구독 전체 교체(`[]` 전체 해제), `async for frame in stream` 은 JSON 프레임 dict 를 내주고 `pong` 은 거른다. 재연결·재구독은 호출자 몫(`personal:order` 는 연결 안에서만 무손실 → 재연결 후 `list_orders` 재동기화). 테스트는 로컬 websockets 서버(`tests/test_stream.py`)로 헤더·구독·PING·프레임 검증 — **실 토스 WS 라이브 검증은 아직 안 함**.
+- **실시간 스트림 `stream.py`** — `TossInvestStream(client, *, url=WS_URL, ping_interval=60)`, async 컨텍스트매니저. `__aenter__` 가 `asyncio.to_thread(client.access_token)` 로 토큰을 받아 `websockets.asyncio.client.connect(..., additional_headers={Authorization})`(websockets 는 **`[ws]` extra, `__aenter__` 안에서만 import** — 기본 설치에 안 끌려옴), keepalive 태스크가 `ping_interval` 마다 텍스트 `PING` 전송(서버는 클라 수신 180초 없으면 끊음). `subscribe(list)` = 구독 전체 교체(`[]` 전체 해제), `async for frame in stream` 은 JSON 프레임 dict 를 내주고 `pong` 은 거른다. 재연결·재구독은 호출자 몫(`personal:order` 는 연결 안에서만 무손실 → 재연결 후 `list_orders` 재동기화). 테스트는 로컬 websockets 서버(`tests/test_stream.py`)로 헤더·구독·PING·프레임 검증 — **실 토스 WS 라이브 검증은 아직 안 함**. 같은 스트림 객체에 동시에 진입할 수 없다. 종료 시 PING 작업을 취소하고 완료를 기다린 뒤 연결과 참조를 정리한다.
 - 진행형 typing: **코어**(accounts/prices/buying-power/orders)는 타입 모델 반환, **얇은** 엔드포인트(holdings/candles/stocks/…)는 언래핑된 `result`(dict/list) 그대로 반환 — 의도된 설계지 TODO 아님.
 
 ### `_request` 오케스트레이션 (`client.py`)
 
 1. `_gate(group)` — 그룹 토큰버킷에서 토큰 획득까지 `sleep`. 피크시간(09:00–09:10 KST)엔 `effective_rate` 로 ORDER/ORDER_INFO 버킷 반토막(단, 해당 그룹이 헤더를 한 번이라도 받은 뒤엔 피크반토막 미적용). 토큰 발급(`/oauth2/token`)은 게이트를 타지 않는다.
 2. `Authorization: Bearer {token}` (TokenManager). `account=True` 면 `X-Tossinvest-Account: {accountSeq}` — 아직 없으면 **그 자리에서 `get_accounts()` 로 첫 계좌를 캐싱**(계좌가 하나도 없을 때만 `RuntimeError`). 여러 스레드가 동시에 도착해도 조회는 한 번이다(`_account_lock`). 2026-09-30 전엔 `get_accounts()` 선호출을 `RuntimeError` 로 강제했는데, mcp 2.1+ 가 예외 텍스트를 가려 MCP 의 계좌 툴이 이유 없이 실패했다.
-3. **응답 직후(상태코드 분기 전) → 응답 헤더로 해당 그룹 버킷 동기화(`_sync_bucket_from_headers`)**. 이어 200 이면 `resp.json()["result"]` 언래핑 반환(본문이 JSON 이 아니면 `invalid-response`, JSON 객체가 아니거나 `result` 가 없으면 `missing-result`), **204 는 `None`**(조건주문 DELETE — 본문도 envelope 도 없음. 이전엔 비2xx 로 떨어져 에러가 됐을 경로).
-4. **401 + `code` ∈ `_REISSUE_TOKEN_CODES`(`expired-token`·`token-revoked`) → `token.invalidate(token)` 후 재발급해 재시도, 최대 2회(`_MAX_TOKEN_REISSUES`)**(429 카운터 보존). 넘긴 `token` 은 이 요청이 실어 보낸 토큰이다. 재발급한 토큰이 재시도가 닿기 전에 또 죽는 건 같은 키로 다른 프로세스도 발급하고 있다는 뜻이라, 둘째 재발급 전에는 짧은 jitter(`_REISSUE_JITTER_SEC`) 만큼 쉬어 서로 엇갈리게 한다. `token-revoked` 는 토스가 client 당 토큰 1개만 살려 두기 때문 — 같은 키로 다른 프로세스가 발급하면 이쪽 토큰이 죽는다(두 프로세스가 번갈아 쓰면 호출마다 재발급 핑퐁, `AUTH` 5/s).
-5. **429 + 잔여 시도 있음 → `backoff_wait(attempt, retry_after)` 만큼 sleep 후 같은 요청 재시도**(`_attempt` 파라미터로 횟수 추적). 소진 시 `RateLimitError` 던짐. **5xx·타임아웃은 재시도 안 함**.
+3. **응답 직후(상태코드 분기 전) → 응답 헤더로 해당 그룹 버킷 동기화(`_sync_bucket_from_headers`)**. 이어 200 이면 `resp.json()["result"]` 언래핑 반환(본문이 JSON 이 아니면 `invalid-response`, JSON 객체가 아니거나 `result` 가 없으면 `missing-result`), 조건주문 DELETE의 204만 `None`을 반환한다. 다른 요청의 204는 `missing-result` 오류다.
+4. **401 + `code` ∈ `_REISSUE_TOKEN_CODES`(`expired-token`·`token-revoked`) → `token.invalidate(token)` 후 재발급해 재시도, 최대 2회(`_MAX_TOKEN_REISSUES`)**. 마지막 시도에서 거절된 토큰도 캐시에서 제거한다(429 카운터 보존). 넘긴 `token` 은 이 요청이 실어 보낸 토큰이다. 재발급한 토큰이 재시도가 닿기 전에 또 죽는 건 같은 키로 다른 프로세스도 발급하고 있다는 뜻이라, 둘째 재발급 전에는 짧은 jitter(`_REISSUE_JITTER_SEC`) 만큼 쉬어 서로 엇갈리게 한다. `token-revoked` 는 토스가 client 당 토큰 1개만 살려 두기 때문 — 같은 키로 다른 프로세스가 발급하면 이쪽 토큰이 죽는다(두 프로세스가 번갈아 쓰면 호출마다 재발급 핑퐁, `AUTH` 5/s).
+5. 429는 `error.retry_after` 또는 지수 백오프와 jitter를 사용한다. 최대 재시도 횟수에 도달하면 `RateLimitError`를 반환한다. 5xx와 타임아웃은 자동으로 재시도하지 않는다.
 6. 그 외 비2xx → `error_from_response(status, body, headers)` 던짐.
+
+### 주문 응답 확인
+
+일반 주문 생성·정정·취소 및 조건주문 등록·정정은 `_post_order`를 거친다. 일반 주문은 `orderId`, 조건주문은 `conditionalOrderId`가 비어 있지 않은 문자열이어야 한다. 서버가 `clientOrderId`를 생략하거나 null로 보내는 경우는 허용한다. 요청과 응답 양쪽에 값이 있으면 일치해야 한다.
+
+ID 검증에 실패하면 `TossInvestError("invalid-response", http_status=200)`를 반환하고 자동으로 재전송하지 않는다. 계좌 조회와 OAuth 오류에는 주문 결과 불명 안내를 붙이지 않는다. 조건주문 취소는 DELETE 요청이며 정상 응답은 204다.
 
 ### 전송 시한 (`send_within`)
 
 `place_order` 와 `create_conditional_order` 는 `send_within=<초>` 를 받는다. 그 시간이 지나면 요청을 더 보내지 않고 `SendDeadlineError` 를 던진다. `clientOrderId` 로 재시도할 때 쓴다: 토스는 그 id 를 10분만 기억하므로, 레이트 게이트나 429 백오프로 재시도가 그보다 늦게 전송되면 새 주문으로 접수된다.
 
-- 시한은 호출 하나에 하나다(`_request` 진입 때 한 번 정해 재귀 재시도에 `_deadline` 으로 넘긴다). 재시도마다 다시 재지 않는다.
+- `_request`는 호출 시 전송 시한을 한 번 계산한다. 무한대·NaN은 거절하며, 이미 지난 시한은 계좌 조회나 인증 전에 차단한다. 401·429 재시도는 한 반복문에서 같은 시한을 공유한다.
 - 검사 지점: 게이트 대기·429 백오프·재발급 jitter 는 `_pause` 가 시한을 넘길 대기면 자지 않고 바로 던진다. 계좌 조회와 토큰 발급은 이 호출이 끊을 수 없는 대기라, HTTP 전송 직전에 `_stop_if_late` 로 한 번 더 본다.
 - `SendDeadlineError` 가 났다면 그 호출은 아무것도 체결시키지 못한 것이다. 호출 안에서 다시 보내는 경우는 429 와 401 재발급뿐이고, 둘 다 요청이 처리되지 않았다는 응답이다.
 
@@ -95,11 +101,11 @@ SDK 는 프로토콜만 정의한다. 구현은 `pytossinvest-mcp` 의 `RedisTok
 
 ## 모듈별 핵심 + 함정
 
-- **`money.py`**: `to_decimal(str|int|Decimal)→Decimal`. **`bool`·`float` 은 `TypeError`** (float 진입 경로 자체를 안 만듦). `NaN`·`Infinity` 는 파싱 불가 문자열과 똑같이 `decimal.InvalidOperation`(음수는 허용, 실현손실 등). `decimal_to_str` = `format(v, "f")`(지수표기 방지). 일반·조건 주문의 등록·정정은 계좌 조회나 인증 전에 주문값이 유한한 양수인지 검사한다. 조건주문은 두 조건의 감시가·주문가도 검사한다. 십진 문자열은 그대로, 정수·`Decimal`은 십진 문자열로 전송한다.
+- **`money.py`**의 `to_decimal`은 bool과 float에 `TypeError`, 비유한 값과 파싱 불가 문자열에 `InvalidOperation`을 발생시킨다. 음수 손익은 허용한다. `client._order_value`는 주문값을 30자 이내의 양수 십진 문자열로 제한하고 `Decimal`의 지수를 확인한 뒤 고정소수점 문자열을 만든다. 일반 주문은 수량·금액 중 하나만, 금액은 MARKET만 가능하다. 금액 주문은 `timeInForce`를 생략하고 MARKET에는 가격을 넣지 않는다.
 - **`models.py`**: `Money = Annotated[Decimal, BeforeValidator(to_decimal)]` — pydantic 이 문자열→Decimal 강제하고 float 거부. `_Base` 는 `populate_by_name=True, extra="ignore"`(서버가 필드 추가해도 안 깨짐). 모델: `Account`(account_no/account_seq/account_type)·`Price`(last_price:Money)·`BuyingPower`(cash_buying_power:Money)·`OrderResponse`(order_id/client_order_id?)·`HoldingsItem`.
 - **`errors.py`**: `error_from_response` 가 **status→예외클래스** 매핑(400 Validation·401 Auth·403 Forbidden·404 NotFound·409 Conflict·422 BusinessRule·429 RateLimit). **모르는 status 는 ≥500 → ServerError, 그 외 → base `TossInvestError`**(안 깨짐). `code` 는 항상 문자열이고 기본값 `"unknown"`(문자열이 아닌 값이 오면 `"unknown"` — 호출자가 `code in {...}` 로 분기하므로). 본문이 표준 모양이 아니어도(JSON 문자열·배열, `error` 가 문자열인 게이트웨이 응답) status 로 고른 클래스에 `code="unknown"` 으로 떨어지고 `AttributeError` 를 내지 않는다. 토큰 엔드포인트만 `oauth_error_from_response`(OAuth2 포맷). `RateLimitError.retry_after` 는 429 의 `Retry-After` 헤더에서만 파싱.
-- **`ratelimit.py`**: `TokenBucket(capacity, refill_per_sec, now)` — `try_acquire(n=1)`/`time_until_available(n=1)`. `effective_rate(group, base, now_kst)` 가 `PEAK_GROUPS={ORDER, ORDER_INFO}` 를 09:00–09:10 KST 동안 반토막. **v0.0.2 구현**: `backoff_wait(attempt, retry_after, *, base=1.0, cap, rng)` 헬퍼(`Retry-After>0` 이면 그대로, 아니면 지수백오프+full jitter, `cap` 상한); `_sync_bucket_from_headers(group, headers)` 가 `X-RateLimit-Limit`→capacity, `1/X-RateLimit-Reset`→refill_per_sec, `min(_tokens, X-RateLimit-Remaining)`→_tokens 로 버킷 동기화, 헤더 없거나 파싱 불가면 no-op. 토큰을 영영 내주지 못할 값(비유한, `Limit<1`, 음수)도 무시한다(받아들이면 게이트가 무한 루프나 0 나눗셈에 빠진다). 재충전 주기는 `retry_max_wait` 로 잘라서, 게이트 대기가 그보다 길어질 상황이면 그냥 보내고 유계인 429 재시도 경로에 맡긴다; 그룹별 `_rate_from_header` 플래그 — 헤더를 한 번 받은 그룹은 `_gate` 에서 피크반토막 미적용(헤더가 진실).
-- **`auth.py`**: `TokenManager.get_token()` 이 `expires_in - 30s` 버퍼까지 메모리 캐싱. `invalidate(token=None)` 로 강제 재발급(client 의 401 재시도가 실패한 토큰을 넘겨 호출, 인자 없이 부르면 무조건 버림). `cache=` 로 `TokenCache` 를 받으면 프로세스 간 공유(위 '프로세스 간 토큰 공유'). `_fetch` 는 form-urlencoded, 비200 이면 `OAuthError`, 200 인데 본문이 깨졌으면(`access_token`·`expires_in` 누락, 비-JSON) `OAuthError("invalid-response")`. 락 동작은 위 '스레드 공유'.
+- **`ratelimit.py`**: `TokenBucket(capacity, refill_per_sec, now)` — `try_acquire(n=1)`/`time_until_available(n=1)`. `effective_rate(group, base, now_kst)` 가 `PEAK_GROUPS={ORDER, ORDER_INFO}` 를 09:00–09:10 KST 동안 반토막. **v0.0.2 구현**: `backoff_wait(attempt, retry_after, *, base=1.0, cap, rng)` 헬퍼(`Retry-After>0` 이면 그대로, 아니면 지수백오프+full jitter, `cap` 상한); `_sync_bucket_from_headers(group, headers)` 가 `X-RateLimit-Limit`→capacity, `1/X-RateLimit-Reset`→refill_per_sec, `min(_tokens, X-RateLimit-Remaining)`→_tokens 로 버킷 동기화, 헤더 없거나 파싱 불가면 no-op. `TokenBucket.sync`는 응답이 도착한 시각까지 먼저 충전한 뒤 남은 토큰 수를 적용한다. 소수 초 대기는 부동소수점 오차 때문에 시계가 제자리에서 반복되지 않도록 최소 한 눈금(`math.ulp`)을 기다린다. 토큰을 영영 내주지 못할 값(비유한, `Limit<1`, 음수)도 무시한다(받아들이면 게이트가 무한 루프나 0 나눗셈에 빠진다). 재충전 주기는 `retry_max_wait` 로 잘라서, 게이트 대기가 그보다 길어질 상황이면 그냥 보내고 유계인 429 재시도 경로에 맡긴다; 그룹별 `_rate_from_header` 플래그 — 헤더를 한 번 받은 그룹은 `_gate` 에서 피크반토막 미적용(헤더가 진실).
+- **`auth.py`**: `TokenManager.get_token()` 이 `expires_in - 30s` 버퍼까지 메모리 캐싱. `invalidate(token=None)` 로 강제 재발급(client 의 401 재시도가 실패한 토큰을 넘겨 호출, 인자 없이 부르면 무조건 버림). `cache=` 로 `TokenCache` 를 받으면 프로세스 간 공유(위 '프로세스 간 토큰 공유'). `_fetch` 는 form-urlencoded, 비200 이면 `OAuthError`, 200 인데 본문이 깨졌으면(`access_token`·`expires_in` 누락, 비-JSON) `OAuthError("invalid-response")`. 자격증명이 비어 있으면 HTTP 호출 전에 `missing-credentials`로 중단한다. 공백·제어문자가 들어간 토큰과 양의 유한한 수가 아닌 TTL은 캐시하지 않는다.
 
 ## 새 엔드포인트 추가 절차
 
@@ -111,6 +117,10 @@ SDK 는 프로토콜만 정의한다. 구현은 `pytossinvest-mcp` 의 `RedisTok
 6. 이 문서 + (외부 스펙 변경이면) [tossinvest-open-api.md](tossinvest-open-api.md) 갱신.
 
 ## 이력
+
+- 2026-12-31 주문 POST의 응답 ID와 멱등 키를 검증한다.
+
+- 2026-12-30 주문 입력과 OAuth 응답 검증, 요청 시한, 재시도와 버킷 시간 계산, WebSocket 종료 처리를 보완했다.
 
 - 2026-11-20 SDK 주문·정정 입력에 금액 검증을 적용하고 빠른 시작 예제를 계좌·시세 조회로 제한했다.
 

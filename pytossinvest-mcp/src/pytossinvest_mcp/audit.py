@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+
+
+def _private_file(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
 
 class AuditLog:
@@ -17,28 +23,43 @@ class AuditLog:
     ):
         self._path = Path(path)
         self._now = now
+        self._lock = threading.Lock()
 
     def record(self, event: dict) -> None:
         entry = {"ts": self._now().isoformat(), **event}
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+        line = json.dumps(entry, ensure_ascii=False, default=str).encode("utf-8", "backslashreplace")
+        self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self._lock, open(self._path, "a+b", opener=_private_file) as f:
+            # An interrupted append may have left a partial last line. Preserve the
+            # bytes, but separate them so they cannot swallow the next reservation.
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(line + b"\n")
+            if event.get("decision") == "reserved":
+                f.flush()
+                os.fsync(f.fileno())
+
+    def iter_events(self) -> Iterator[dict]:
+        """Read one record at a time, isolating torn UTF-8 and malformed JSON to their line."""
+        try:
+            with open(self._path, "rb", opener=_private_file) as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        event = json.loads(line.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(event, dict):
+                        yield event
+        except FileNotFoundError:
+            return
 
     def read_events(self) -> list[dict]:
         """Parse the JSONL audit file into events (missing file -> [], bad lines skipped)."""
-        if not self._path.exists():
-            return []
-        events: list[dict] = []
-        with self._path.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except ValueError:
-                    continue
-        return events
+        return list(self.iter_events())
 
 
 class RedisAuditSink:

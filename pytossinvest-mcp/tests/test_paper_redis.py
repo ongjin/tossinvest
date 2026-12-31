@@ -122,3 +122,162 @@ def _make_two_currency_state():
         realized_pnl={"KRW": Decimal("0"), "USD": Decimal("0")},
         counter=0,
     )
+
+
+def test_stale_paper_write_cannot_overwrite_a_competing_fill(r):
+    other = _broker(r, cash="100")
+    buy = dict(symbol="005930", side="BUY", order_type="LIMIT", fill_price="70",
+               quantity="1", currency="KRW")
+
+    def delayed_id():
+        # The process resumed after its former lease would have expired.
+        r.delete("lock:paper")
+        other.place(**buy, client_order_id="accepted")
+        return "delayed"
+
+    broker = PaperBroker(RedisPaperStore(r, starting_cash="100"), next_id=delayed_id)
+    with pytest.raises(PaperError, match="insufficient"):
+        broker.place(**buy, client_order_id="delayed")
+    assert [o.client_order_id for o in other.list_orders()] == ["accepted"]
+    assert broker.buying_power("KRW") == Decimal("30")
+
+
+def test_paper_account_queries_use_one_snapshot_each(r, monkeypatch, app_factory):
+    from pytossinvest_mcp import tools
+    app = app_factory()
+    app.paper = _broker(r, cash={"KRW": "500", "USD": "30"})
+    reads = []
+    execute_command = r.execute_command
+
+    def count_reads(command, key, *args, **kwargs):
+        reads.append(key)
+        return execute_command(command, key, *args, **kwargs)
+
+    # Count every Redis command, including both string and hash reads.
+    monkeypatch.setattr(r, "execute_command", count_reads)
+    result = tools.get_buying_power(app)
+    assert [item["cashBuyingPower"] for item in result["buyingPower"]] == ["500", "30"]
+    assert tools.get_order_readiness(app, "005930")["buyingPower"] == "500"
+    assert reads == ["paper", "paper"]
+
+
+def test_legacy_position_currency_uses_the_same_symbol_rule_as_new_orders():
+    item = {"quantity": "2", "avg_price": "100"}
+    state = _paper_state_from_dict(dict(cash="20", counter=2, orders=[],
+                                        positions={"BRK.B": item, "0101N0": item}))
+    assert state.positions["BRK.B"].currency == "USD"
+    assert state.positions["0101N0"].currency == "KRW"
+
+
+def _fill(broker, client_id):
+    return broker.place(symbol="005930", side="BUY", order_type="LIMIT", quantity="1",
+                        fill_price="100", currency="KRW", client_order_id=client_id)
+
+
+def test_append_and_single_lookups_do_not_decode_unrelated_orders(r, monkeypatch):
+    import pytossinvest_mcp.redis_stores as stores
+    broker = _broker(r)
+    first = _fill(broker, "first")
+    for i in range(50):
+        _fill(broker, str(i))
+
+    decoded = []
+    loads = stores.json.loads
+
+    def observe(raw, *args, **kwargs):
+        decoded.append(len(raw))
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(stores.json, "loads", observe)
+    assert broker.buying_power("KRW") == Decimal("994900")
+    assert broker.get_order(first.order_id) == first
+    assert _fill(broker, "first") == first
+    assert _fill(broker, "last").order_id == "paper-52"
+    assert max(decoded) < 1000  # even one whole-history read here is over 8 KB
+
+
+def test_legacy_history_roundtrip_can_be_rolled_back_without_losing_fills(r):
+    import json
+    from pytossinvest_mcp.paper import MemoryPaperStore
+    old = MemoryPaperStore(starting_cash="1000")
+    first = _fill(PaperBroker(old), "before")
+    legacy = json.dumps(_paper_state_to_dict(old.load()))
+    r.set("paper", legacy)
+    broker = _broker(r)
+    assert broker.get_order("paper-1") == first
+    assert _fill(broker, "before") == first
+    assert r.get("paper") == legacy  # a lookup or replay never migrates a key
+    second = _fill(broker, "after")
+    assert r.type("paper") == "hash"
+    assert _fill(_broker(r), "before") == first
+    assert broker.list_orders() == [first, second]
+    assert broker.buying_power("KRW") == Decimal("800")
+    store = RedisPaperStore(r, starting_cash="0")
+    store.restore_legacy_format()
+    saved = _paper_state_from_dict(json.loads(r.get("paper")))
+    assert saved.orders == [first, second] and saved.counter == 2
+    assert saved.cash["KRW"] == Decimal("800")
+    assert _fill(_broker(r), "third").order_id == "paper-3"
+    assert [o.client_order_id for o in broker.list_orders()] == ["before", "after", "third"]
+
+
+def test_failed_or_interleaved_migration_never_replaces_a_newer_fill(r):
+    import json
+    empty = _paper_state_to_dict(RedisPaperStore(r, starting_cash="100").load())
+    r.set("paper", json.dumps(empty))
+    other = _broker(r)
+
+    def delayed_id():
+        _fill(other, "winner")
+        return "lost"
+
+    slow = PaperBroker(RedisPaperStore(r, starting_cash="100"), next_id=delayed_id)
+    with pytest.raises(PaperError, match="insufficient"):
+        _fill(slow, "loser")
+    assert [o.client_order_id for o in other.list_orders()] == ["winner"]
+    assert other.buying_power("KRW") == 0
+    assert r.keys("*") == ["paper"]
+
+
+def test_redis_preserves_insertion_order_for_custom_ids_and_unkeyed_fills(r):
+    ids = iter(["zeta", "alpha", "a:2", "1", "beta"])
+    broker = PaperBroker(RedisPaperStore(r, starting_cash="500"), next_id=lambda: next(ids))
+    orders = [_fill(broker, key) for key in ["a", None, "b", None, "last"]]
+    assert _broker(r).list_orders() == orders
+    assert _broker(r).get_order("a:2") == orders[2]
+    assert _fill(_broker(r), "last") == orders[-1]
+
+
+def test_same_candidate_id_from_competing_snapshot_recalculates_on_latest_state(r):
+    broker = _broker(r, cash="300")
+    other = _broker(r, cash="300")
+    original = broker._make_id
+
+    def finish_second(state):
+        broker._make_id = original
+        _fill(other, "first")
+        return original(state)
+
+    broker._make_id = finish_second
+    assert _fill(broker, "second").order_id == "paper-2"
+    assert broker.buying_power("KRW") == Decimal("100")
+    assert [o.client_order_id for o in broker.list_orders()] == ["first", "second"]
+
+
+def test_redis_missing_balance_does_not_reinitialize_an_existing_account(r):
+    broker = _broker(r, cash="300")
+    _fill(broker, "first")
+    r.hdel("paper", "state")
+    broker = PaperBroker(RedisPaperStore(r, starting_cash="1000"), next_id=lambda: "new-id")
+    with pytest.raises(PaperError, match="account state"):
+        _fill(broker, "second")
+    assert broker.get_order("paper-1").client_order_id == "first"
+
+
+def test_redis_rejected_legacy_order_leaves_snapshot_intact(r):
+    import json
+    raw = json.dumps(_paper_state_to_dict(RedisPaperStore(r, starting_cash="10").load()))
+    r.set("paper", raw)
+    with pytest.raises(PaperError):
+        _fill(_broker(r), "rejected")
+    assert r.get("paper") == raw

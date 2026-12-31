@@ -64,8 +64,10 @@ def test_retries_once_on_expired_token():
             httpx.Response(200, json={"result": []}),
         ]
     )
-    c = _client()
-    result = c._request("GET", "/api/v1/accounts", group="ACCOUNT")
+    clock = _SteppingClock()
+    with _client_on(clock) as c:
+        result = c._request("GET", "/api/v1/accounts", group="ACCOUNT")
+    assert clock.slept == [1.0]
     assert result == []
     assert route.call_count == 2
 
@@ -80,8 +82,10 @@ def test_retries_once_on_revoked_token():
             httpx.Response(200, json={"result": []}),
         ]
     )
-    c = _client()
-    result = c._request("GET", "/api/v1/accounts", group="ACCOUNT")
+    clock = _SteppingClock()
+    with _client_on(clock) as c:
+        result = c._request("GET", "/api/v1/accounts", group="ACCOUNT")
+    assert clock.slept == [1.0]
     assert result == []
     assert route.call_count == 2
     assert token_route.call_count == 2  # the revoked token was dropped and re-issued
@@ -560,3 +564,101 @@ def test_send_deadline_is_one_deadline_for_the_whole_call_not_per_retry():
 
     assert clock.slept == [30.0]   # the first backoff fits, the second would end at 60s
     assert route.call_count == 2
+
+
+def test_expired_send_budget_does_not_start_token_or_account_lookup(respx_mock):
+    from pytossinvest.errors import SendDeadlineError
+    with _client() as c:
+        with pytest.raises(SendDeadlineError):
+            c.place_order(**ORDER, send_within=0)
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_nonfinite_deadline_never_sends(respx_mock, bad):
+    with _client() as c:
+        with pytest.raises(ValueError):
+            c.place_order(**ORDER, send_within=bad)
+    assert not respx_mock.calls
+
+
+@respx.mock
+def test_last_revoked_token_not_used_for_next_call():
+    from pytossinvest.errors import AuthError
+    respx.post(f"{BASE}/oauth2/token").mock(side_effect=[
+        httpx.Response(200, json={"access_token": f"token-{i}", "expires_in": 3600})
+        for i in range(4)
+    ])
+    prices = respx.get(f"{BASE}/api/v1/prices").mock(side_effect=[
+        _revoked(), _revoked(), _revoked(), httpx.Response(200, json={"result": []})])
+    with _client() as c:
+        with pytest.raises(AuthError):
+            c.get_prices(["005930"])
+        c.get_prices(["005930"])
+    assert prices.calls.last.request.headers["Authorization"] == "Bearer token-3"
+
+
+@respx.mock
+def test_deep_error_body_still_reports_http_status():
+    from pytossinvest.errors import ServerError
+    _token_route()
+    respx.get(f"{BASE}/api/v1/prices").respond(status_code=503, text="[" * 2000 + "]" * 2000)
+    with _client() as c:
+        with pytest.raises(ServerError) as exc:
+            c.get_prices(["005930"])
+    assert exc.value.http_status == 503
+
+
+def test_server_remaining_applies_from_the_response_time():
+    clock = _SteppingClock()
+    with _client_on(clock) as c:
+        c._gate("MARKET_DATA")
+        clock.t += 2
+        c._sync_bucket_from_headers("MARKET_DATA", {
+            "X-RateLimit-Limit": "10", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0.25",
+        })
+        c._gate("MARKET_DATA")
+    assert clock.slept == [0.25]
+
+
+@pytest.mark.parametrize("options", [
+    {"max_retries": -1}, {"max_retries": 1.5},
+    {"retry_max_wait": -1}, {"retry_max_wait": float("nan")},
+])
+def test_invalid_retry_policy_refused_at_construction(options):
+    with pytest.raises(ValueError):
+        TossInvestClient("cid", "secret", base_url=BASE, **options)
+
+
+@respx.mock
+def test_long_retry_sequence_stays_bounded_without_growing_the_stack():
+    _token_route()
+    prices = respx.get(f"{BASE}/api/v1/prices").respond(429, json={"error": {}})
+    clock = _SteppingClock()
+    clock.MAX_SLEEPS = 1200
+    with _client_on(clock, max_retries=1050, rng=lambda: 1) as client:
+        with pytest.raises(RateLimitError):
+            client.get_prices(["005930"])
+    assert prices.call_count == 1051
+    assert max(clock.slept) == 60
+
+
+@respx.mock
+def test_unexpected_empty_order_result_is_not_reported_as_success():
+    from pytossinvest.errors import TossInvestError
+    _token_route()
+    respx.post(f"{BASE}/api/v1/orders/123/modify").respond(204)
+    with TossInvestClient("cid", "secret", base_url=BASE, account_seq=1) as client:
+        with pytest.raises(TossInvestError, match="missing-result") as exc:
+            client.modify_order("123", order_type="LIMIT", quantity="1", price="100")
+    assert exc.value.http_status == 204
+
+
+def test_fractional_refill_wait_always_advances_the_clock():
+    clock = _SteppingClock()
+    with _client_on(clock) as c:
+        c._sync_bucket_from_headers("MARKET_DATA", {
+            "X-RateLimit-Limit": "10", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0.3",
+        })
+        c._gate("MARKET_DATA")
+        assert sum(clock.slept) == pytest.approx(0.3)

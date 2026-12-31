@@ -38,6 +38,7 @@ def test_get_prices_returns_models():
     )
     c = _client()
     prices = c.get_prices(["005930", "000660"])
+    assert isinstance(prices[0], Price)
     assert prices[0].last_price == Decimal("70000")
     assert route.calls.last.request.url.params["symbols"] == "005930,000660"
 

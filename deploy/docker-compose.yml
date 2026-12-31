@@ -4,6 +4,11 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]   # AOF: spend/paper counters survive restart
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
     volumes:
       - redis-data:/data
     restart: unless-stopped
@@ -22,16 +27,28 @@ services:
       TOSSINVEST_MODE: ${TOSSINVEST_MODE:-paper}
       TOSSINVEST_CLIENT_ID: ${TOSSINVEST_CLIENT_ID:-}
       TOSSINVEST_CLIENT_SECRET: ${TOSSINVEST_CLIENT_SECRET:-}
-      # OPTIONAL Host pinning (defense-in-depth). Uncomment ONLY together with the
-      # matching .env line — the value must be a non-empty JSON list (empty fails to parse).
-      # TOSSINVEST_HTTP_ALLOWED_HOSTS: ${TOSSINVEST_HTTP_ALLOWED_HOSTS}
-      # OPTIONAL account choice when the Toss login has more than one account. Uncomment
-      # ONLY together with the matching .env line (an empty value fails to parse).
-      # TOSSINVEST_ACCOUNT_SEQ: ${TOSSINVEST_ACCOUNT_SEQ}
+      TOSSINVEST_ALLOW_LIVE: ${TOSSINVEST_ALLOW_LIVE:-0}
+      # Forward explicitly configured options only. Omitted keys use Settings defaults.
+      TOSSINVEST_HTTP_ALLOWED_HOSTS:
+      TOSSINVEST_ACCOUNT_SEQ:
+      TOSSINVEST_MAX_ORDER_AMOUNT:
+      TOSSINVEST_DAILY_ORDER_LIMIT:
+      TOSSINVEST_MAX_ORDER_AMOUNT_USD:
+      TOSSINVEST_DAILY_ORDER_LIMIT_USD:
+      TOSSINVEST_ALLOW_SYMBOLS:
+      TOSSINVEST_DENY_SYMBOLS:
+      TOSSINVEST_ENFORCE_MARKET_HOURS:
+      TOSSINVEST_LIVE_CONFIRM_MIN_DELAY_SEC:
+      TOSSINVEST_CONFIRMATION_TTL_SEC:
+      TOSSINVEST_PAPER_STARTING_CASH:
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${TOSSINVEST_PUBLISH_HOST:-127.0.0.1}:8000:8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
     restart: unless-stopped
 
 volumes:

@@ -10,7 +10,6 @@ Measures both flows against the same server and solves for N.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path

@@ -114,3 +114,12 @@ def test_http_allowed_hosts_rejects_unlisted_host(tmp_path):
     with TestClient(app) as client:
         r = _initialize(client, "evil.example.com")
     assert r.status_code == 421          # not in the allowlist → DNS-rebinding guard 421s
+
+
+def test_ambiguous_authorization_is_rejected():
+    with TestClient(_guarded_app("secret")) as client:
+        response = client.get("/x", headers=[
+            ("Authorization", "Bearer secret"), ("Authorization", "Bearer other")
+        ])
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"

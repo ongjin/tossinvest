@@ -75,3 +75,16 @@ def test_detail_notional_is_unknown_without_prices():
 ])
 def test_detail_notional_is_unknown_for_unexpected_shapes(detail):
     assert detail_notional(detail) is None   # -> the full new notional is counted
+
+
+@pytest.mark.parametrize("date", ["20260731", "2026-W31-5"])
+def test_expiry_requires_calendar_date_with_hyphens(date):
+    with pytest.raises(GuardrailError, match="invalid-order-params"):
+        build_request(**dict(BASE, expire_date=date))
+
+
+@pytest.mark.parametrize("group_type,second", [("unknown", None), ("OTO", None),
+                                               ("SINGLE", {"orderPrice": "100"})])
+def test_unrecognized_original_group_cannot_discount_a_modify(group_type, second):
+    assert detail_notional({"type": group_type, "orderType": "LIMIT", "quantity": "2",
+                            "first": {"orderPrice": "90"}, "second": second}) is None

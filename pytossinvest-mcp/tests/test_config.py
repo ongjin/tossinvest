@@ -209,3 +209,30 @@ def test_redis_backend_shares_the_access_token_between_instances(monkeypatch):
 
 def test_memory_backend_keeps_the_access_token_in_process(monkeypatch):
     assert _client_kwargs(monkeypatch)["token_cache"] is None
+
+
+def test_settings_do_not_print_credentials_in_repr_or_validation_errors():
+    secrets = dict(client_id="test-client-id", client_secret="private-client-secret",
+                   redis_url="redis://user:private-password@localhost", auth_token="private-bearer")
+    with pytest.raises(ValueError) as exc:
+        _settings(mode="live", **secrets)
+    text = repr(_settings(**secrets)) + str(exc.value)
+    assert all(value not in text for value in secrets.values())
+
+
+@pytest.mark.parametrize("bad", [" ", "a b", "secret\n", "제어문자"])
+def test_http_rejects_unusable_bearer_values(bad):
+    with pytest.raises(ValueError, match="TOSSINVEST_AUTH_TOKEN"):
+        _settings(transport="http", auth_token=bad)
+
+
+@pytest.mark.parametrize("params", [
+    {"confirmation_ttl_sec": 0}, {"confirmation_ttl_sec": -1},
+    {"live_confirm_min_delay_sec": -2},
+    {"mode": "live", "allow_live": True, "live_confirm_min_delay_sec": 120},
+    {"daily_order_limit": "-1"}, {"max_order_amount_usd": "-1"},
+    {"paper_starting_cash": {"USD": "-1"}},
+])
+def test_invalid_safety_configuration_fails_at_startup(params):
+    with pytest.raises(ValueError):
+        _settings(**params)

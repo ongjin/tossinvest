@@ -62,7 +62,7 @@ with TossInvestClient(client_id="...", client_secret="...") as c:
 
 `with` 블록을 벗어나면 내부 `httpx.Client` 가 닫힙니다(`c.close()` 수동 호출도 가능).
 
-주문·정정의 가격, 수량, 금액에는 양의 유한한 십진 문자열, `Decimal`, 정수를 사용할 수 있습니다. SDK는 이를 JSON 문자열로 전송합니다. 조건주문의 감시가와 주문가에도 같은 규칙이 적용됩니다. 주문 흐름은 키 없이 [paper 데모](https://github.com/ongjin/tossinvest/tree/main/examples)에서 실행할 수 있습니다.
+주문·정정의 가격, 수량, 금액에는 양의 유한한 십진 문자열, `Decimal`, 정수를 사용할 수 있습니다. SDK는 이를 최대 30자의 양수 십진 문자열로 전송합니다. 수량과 금액 중 하나만 지정하세요. 지정가에는 가격이 필요하고 시장가에는 가격을 생략합니다. 달러 금액 주문은 MARKET 전용이며 `timeInForce`를 보내지 않습니다. 조건주문의 감시가와 주문가에도 같은 규칙이 적용됩니다. 주문 흐름은 키 없이 [paper 데모](https://github.com/ongjin/tossinvest/tree/main/examples)에서 실행할 수 있습니다.
 
 ---
 
@@ -108,7 +108,7 @@ TossInvestClient(
 
 계좌가 둘 이상이면 `account_seq` 로 주문·잔고 조회에 쓸 계좌를 고르세요(`get_accounts()` 의 `Account.account_seq`). 생략하면 첫 계좌를 씁니다.
 
-클라이언트 하나를 **여러 스레드가 공유해도 됩니다**. 토큰 발급은 락으로 한 번에 묶여 있어, 동시 호출이 서로의 토큰을 revoke 하지 않습니다(토스는 client 당 유효 토큰이 1개). 유휴 연결은 60초까지 재사용합니다.
+클라이언트 하나를 **여러 스레드가 공유해도 됩니다**. 토큰 발급은 락으로 한 번에 묶여 있어, 동시 호출이 서로의 토큰을 revoke 하지 않습니다(토스는 client 당 유효 토큰이 1개). 유휴 연결은 60초까지 재사용합니다. 자격증명이 비어 있으면 토큰 발급 요청 전에 `missing-credentials` 오류가 발생합니다.
 
 **여러 프로세스**가 같은 키를 쓰면 프로세스끼리는 여전히 서로의 토큰을 죽입니다. `token_cache` 에 `pytossinvest.auth.TokenCache`(`lock`·`load`·`save`·`discard`) 구현체를 주면 한 프로세스만 발급하고 나머지는 그 토큰을 씁니다. `pytossinvest-mcp` 는 redis 백엔드에서 이를 자동으로 씁니다.
 
@@ -177,9 +177,11 @@ list_conditional_orders(status="OPEN", symbol=None, cursor=None, limit=20) -> di
 get_conditional_order(conditional_order_id) -> dict
 ```
 
+주문 등록·정정 또는 일반 주문 취소 응답에 주문 ID가 없거나 응답의 `clientOrderId`가 요청과 다르면 HTTP 200이어도 `invalid-response` 오류가 납니다. 이미 주문이 접수됐을 수 있습니다. 먼저 `list_orders` 또는 `list_conditional_orders`로 상태를 확인하세요.
+
 > 조건주문 목록에는 앱 등 다른 채널에서 만든 조건주문도 섞여 나옵니다.
 
-**실시간 스트림** (`pip install "pytossinvest-sdk[ws]"`) — 구독은 선언형이라 `subscribe()` 한 번이 구독 전체를 바꿉니다(`[]` = 전체 해제). 60초마다 `PING` keepalive 를 알아서 보냅니다.
+**실시간 스트림** (`pip install "pytossinvest-sdk[ws]"`) — 구독은 선언형이라 `subscribe()` 한 번이 구독 전체를 바꿉니다(`[]` = 전체 해제). 기본 60초마다 `PING`을 보냅니다. 같은 스트림을 중첩해서 열 수 없습니다. `async with` 종료 시 PING 작업과 연결을 정리합니다.
 
 ```python
 import asyncio
@@ -244,7 +246,7 @@ decimal_to_str(Decimal("70000.50"))  # "70000.50"  — 지수표기 방지(forma
 | `STOCK_ALL` | 1 | `STOCK_TRADING_TREND` | 10 |
 | `RANKING` | 5 | `MARKET_INDICATOR` | 10 |
 
-**피크 반토막**: `PEAK_GROUPS = {ORDER, ORDER_INFO}` 는 09:00–09:10 KST 개장 동시호가 동안 TPS 가 절반(6→3)으로 떨어집니다. 단, 서버 응답 헤더(`X-RateLimit-*`)를 한 번이라도 받은 그룹은 이후 피크반토막 미적용 — 헤더가 진실. 토큰 발급(`AUTH`)은 버킷을 거치지 않습니다. 말이 안 되는 헤더 값(비유한, `Limit<1`, 음수)은 무시하고, 버킷 대기는 `retry_max_wait` 를 넘지 않습니다. 버킷이 요청 속도를 조절(pacing)하며, 서버가 `429` 를 주면 자동으로 재시도합니다(`max_retries=3`, 백오프+jitter). 재시도 소진 시 `RateLimitError` 로 표면화됩니다.
+**첫 헤더를 받기 전 SDK 기본값**. `PEAK_GROUPS = {ORDER, ORDER_INFO}` 는 09:00–09:10 KST 개장 동시호가 동안 TPS 가 절반(6→3)으로 떨어집니다. 단, 서버 응답 헤더(`X-RateLimit-*`)를 한 번이라도 받은 그룹은 이후 피크반토막 미적용 — 헤더가 진실. 토큰 발급(`AUTH`)은 버킷을 거치지 않습니다. 말이 안 되는 헤더 값(비유한, `Limit<1`, 음수)은 무시하고, 버킷 대기는 `retry_max_wait` 를 넘지 않습니다. 버킷이 요청 속도를 조절(pacing)하며, 서버가 `429` 를 주면 자동으로 재시도합니다(`max_retries=3`, 백오프+jitter). 재시도 소진 시 `RateLimitError` 로 표면화됩니다.
 
 ### 에러 처리 (`errors.py`)
 

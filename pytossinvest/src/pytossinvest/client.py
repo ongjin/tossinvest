@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import threading
 import time as _time
 from datetime import datetime
@@ -14,6 +15,7 @@ import httpx
 
 from .auth import TokenCache, TokenManager
 from .errors import error_from_response, SendDeadlineError, TossInvestError
+from .models import Account, BuyingPower, OrderResponse, Price
 from .money import decimal_to_str, to_decimal
 from .ratelimit import TokenBucket, effective_rate, backoff_wait
 
@@ -71,13 +73,30 @@ _PATH_STRUCTURE_CHARS = frozenset("/\\%?#;")
 
 
 _OrderValue = str | Decimal | int
+_MAX_ORDER_CHARS = 30  # OpenAPI decimal fields
+_ORDER_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 
 def _order_value(value: _OrderValue) -> str:
+    if isinstance(value, str) and len(value) > _MAX_ORDER_CHARS:
+        raise ValueError("order value exceeds the maximum decimal length")
     number = to_decimal(value)
     if number <= 0:
         raise ValueError("order prices, quantities and amounts must be positive")
-    return value if isinstance(value, str) else decimal_to_str(number)
+    # Bound expansion before formatting Decimal values with a large exponent.
+    if number.adjusted() >= _MAX_ORDER_CHARS or number.as_tuple().exponent < -_MAX_ORDER_CHARS:
+        raise ValueError("order value exceeds the maximum decimal length")
+    text = value if isinstance(value, str) else decimal_to_str(number)
+    if len(text) > _MAX_ORDER_CHARS or not _ORDER_DECIMAL.fullmatch(text):
+        raise ValueError("order values must be plain decimal strings up to 30 characters")
+    return text
+
+
+def _check_price(order_type: str, price: _OrderValue | None) -> None:
+    if order_type == "LIMIT" and price is None:
+        raise ValueError("LIMIT requires a price")
+    if order_type == "MARKET" and price is not None:
+        raise ValueError("MARKET takes no price")
 
 
 def _order_leg(leg: dict) -> dict:
@@ -127,6 +146,10 @@ class TossInvestClient:
         """account_seq picks the account that account-scoped calls use; left unset, the first
         account from get_accounts() is used. One client may be shared between threads.
         token_cache lets several processes on one client id share its single live token."""
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
+        if not math.isfinite(retry_max_wait) or retry_max_wait < 0:
+            raise ValueError("retry_max_wait must be finite and non-negative")
         self._http = httpx.Client(base_url=base_url, timeout=timeout, limits=_HTTP_LIMITS)
         self._token = TokenManager(client_id, client_secret, http=self._http, now=monotonic,
                                    cache=token_cache)
@@ -216,11 +239,10 @@ class TossInvestClient:
         # is sent anyway and the bounded 429 path takes over.
         refill_period = min(reset_f, self._retry_max_wait)
 
+        if refill_period > 0 and not math.isfinite(1.0 / refill_period):
+            return
         with self._rate_lock:
-            bucket.capacity = limit_f
-            if refill_period > 0:
-                bucket.refill_per_sec = 1.0 / refill_period
-            bucket._tokens = min(bucket._tokens, remaining_f)
+            bucket.sync(limit_f, remaining_f, refill_period)
             self._rate_from_header[group] = True
 
     def _request(
@@ -233,88 +255,77 @@ class TossInvestClient:
         params: dict | None = None,
         json: dict | None = None,
         send_within: float | None = None,
-        _deadline: float | None = None,
-        _reissues: int = 0,
-        _attempt: int = 0,
+        invalid_response_hint: str = "",
     ) -> Any:
         """send_within: seconds from now after which the request must not be sent any more
         (SendDeadlineError). For a request with an idempotency key that the server remembers
         for a limited time: a retry held up by rate limiting until after that time would be
         taken as a new request."""
+        deadline = None
         if send_within is not None:
-            _deadline = self._monotonic() + send_within
+            if not math.isfinite(send_within):
+                raise ValueError("send_within must be finite")
+            deadline = self._monotonic() + send_within
+            self._stop_if_late(deadline)
         if account and self._account_seq is None:
             with self._account_lock:  # threads arriving together share one lookup
                 if self._account_seq is None:
                     self.get_accounts()  # caches the first account's accountSeq
             if self._account_seq is None:
                 raise RuntimeError("account context required but the API returned no account")
-        self._gate(group, _deadline)
-        token = self._token.get_token()
-        headers = {"Authorization": f"Bearer {token}"}
-        if account:
-            headers["X-Tossinvest-Account"] = str(self._account_seq)
+        attempts = reissues = 0
+        while True:
+            self._stop_if_late(deadline)
+            self._gate(group, deadline)
+            token = self._token.get_token()
+            headers = {"Authorization": f"Bearer {token}"}
+            if account:
+                headers["X-Tossinvest-Account"] = str(self._account_seq)
 
-        # last look: the account lookup and the token issue above are not sleeps this call
-        # can cut short
-        self._stop_if_late(_deadline)
-        resp = self._http.request(method, path, params=params, json=json, headers=headers)
-        self._sync_bucket_from_headers(group, resp.headers)
+            self._stop_if_late(deadline)  # account lookup or token issue may have taken time
+            resp = self._http.request(method, path, params=params, json=json, headers=headers)
+            self._sync_bucket_from_headers(group, resp.headers)
+            if resp.status_code == 204:
+                if method == "DELETE":  # conditional order cancellation has no body
+                    return None
+                raise TossInvestError(
+                    "missing-result", "unexpected empty response" + invalid_response_hint, http_status=204,
+                )
 
-        if resp.status_code == 200:
             try:
                 body = resp.json()
             except (ValueError, RecursionError):
-                raise TossInvestError(
-                    "invalid-response", "200 response body was not valid JSON",
-                    http_status=200,
-                )
-            if not isinstance(body, dict) or "result" not in body:
-                raise TossInvestError(
-                    "missing-result", "200 response had no 'result' field",
-                    http_status=200,
-                )
-            return body["result"]
+                if resp.status_code == 200:
+                    raise TossInvestError(
+                        "invalid-response", "200 response body was not valid JSON" + invalid_response_hint,
+                        http_status=200,
+                    ) from None
+                body = {}
 
-        if resp.status_code == 204:  # no body and no result envelope (conditional-order DELETE)
-            return None
+            if resp.status_code == 200:
+                if not isinstance(body, dict) or "result" not in body:
+                    raise TossInvestError(
+                        "missing-result", "200 response had no 'result' field" + invalid_response_hint,
+                        http_status=200,
+                    )
+                return body["result"]
 
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        error = error_from_response(resp.status_code, body, resp.headers)
-
-        reissue = (
-            resp.status_code == 401
-            and _reissues < _MAX_TOKEN_REISSUES
-            and error.code in _REISSUE_TOKEN_CODES
-        )
-        if reissue:
-            self._token.invalidate(token)  # a no-op if another thread already re-issued
-            if _reissues:
-                self._pause(self._rng() * _REISSUE_JITTER_SEC, _deadline)
-            return self._request(
-                method, path, group=group, account=account, params=params, json=json,
-                _deadline=_deadline, _reissues=_reissues + 1, _attempt=_attempt,
-            )
-
-        if resp.status_code == 429 and _attempt < self._max_retries:
-            retry_after = None
-            raw = resp.headers.get("Retry-After")
-            if raw is not None:
-                try:
-                    retry_after = float(raw)
-                except (TypeError, ValueError):
-                    retry_after = None
-            self._pause(backoff_wait(_attempt, retry_after,
-                                     cap=self._retry_max_wait, rng=self._rng), _deadline)
-            return self._request(
-                method, path, group=group, account=account, params=params, json=json,
-                _deadline=_deadline, _reissues=_reissues, _attempt=_attempt + 1,
-            )
-
-        raise error
+            error = error_from_response(resp.status_code, body, resp.headers)
+            if resp.status_code == 401 and error.code in _REISSUE_TOKEN_CODES:
+                self._token.invalidate(token)
+                if reissues >= _MAX_TOKEN_REISSUES:
+                    raise error
+                if reissues:
+                    self._pause(self._rng() * _REISSUE_JITTER_SEC, deadline)
+                reissues += 1
+                continue
+            if resp.status_code == 429 and attempts < self._max_retries:
+                wait = backoff_wait(attempts, error.retry_after,
+                                    cap=self._retry_max_wait, rng=self._rng)
+                self._pause(wait, deadline)
+                attempts += 1
+                continue
+            raise error
 
     def access_token(self) -> str:
         """A current OAuth access token (cached, refreshed when near expiry), e.g. for the
@@ -323,7 +334,6 @@ class TossInvestClient:
 
     # --- account / asset ---
     def get_accounts(self) -> list:
-        from .models import Account
         result = self._request("GET", "/api/v1/accounts", group="ACCOUNT")
         accounts = [Account.model_validate(a) for a in result]
         if self._account_seq is None and accounts:
@@ -336,7 +346,6 @@ class TossInvestClient:
 
     # --- market data ---
     def get_prices(self, symbols: list[str]) -> list:
-        from .models import Price
         result = self._request(
             "GET", "/api/v1/prices", group="MARKET_DATA",
             params={"symbols": ",".join(symbols)},
@@ -421,7 +430,6 @@ class TossInvestClient:
 
     # --- order info ---
     def get_buying_power(self, currency: str) -> "BuyingPower":
-        from .models import BuyingPower
         result = self._request("GET", "/api/v1/buying-power", group="ORDER_INFO",
                               account=True, params={"currency": currency})
         return BuyingPower.model_validate(result)
@@ -446,6 +454,25 @@ class TossInvestClient:
         return self._request("GET", f"/api/v1/orders/{_path_seg(order_id)}", group="ORDER_HISTORY", account=True)
 
     # --- order write ---
+    def _post_order(self, path: str, payload: dict, *, group: str,
+                    send_within: float | None = None) -> dict:
+        """A malformed acknowledgement leaves the outcome unknown. Keep its
+        HTTP status so the MCP can distinguish it from a definite rejection."""
+        conditional = group == "CONDITIONAL_ORDER"
+        id_field = "conditionalOrderId" if conditional else "orderId"
+        lookup = "list_conditional_orders" if conditional else "list_orders"
+        advice = f"Order outcome unknown. Check {lookup} before submitting again."
+        result = self._request("POST", path, group=group, account=True, json=payload,
+                               send_within=send_within, invalid_response_hint=f". {advice}")
+        order_id = result.get(id_field) if isinstance(result, dict) else None
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise TossInvestError("invalid-response", f"Invalid {id_field}. {advice}", http_status=200)
+        echoed = result.get("clientOrderId")
+        expected = payload.get("clientOrderId")
+        if echoed is not None and (not isinstance(echoed, str) or expected is not None and echoed != expected):
+            raise TossInvestError("invalid-response", f"Invalid clientOrderId. {advice}", http_status=200)
+        return result
+
     def place_order(self, *, symbol: str, side: str, order_type: str,
                     quantity: _OrderValue | None = None, price: _OrderValue | None = None,
                     order_amount: _OrderValue | None = None, time_in_force: str = "DAY",
@@ -454,32 +481,39 @@ class TossInvestClient:
                     send_within: float | None = None) -> "OrderResponse":
         """send_within bounds how late the order may still be sent (see _request). Give it
         when retrying with a client_order_id: the API deduplicates that id for 10 minutes."""
-        from .models import OrderResponse
         payload: dict = {"symbol": symbol, "side": side, "orderType": order_type,
-                         "timeInForce": time_in_force, "confirmHighValueOrder": confirm_high_value_order}
+                         "confirmHighValueOrder": confirm_high_value_order}
         if quantity is not None:
             payload["quantity"] = _order_value(quantity)
         if price is not None:
             payload["price"] = _order_value(price)
         if order_amount is not None:
             payload["orderAmount"] = _order_value(order_amount)
+            if order_type != "MARKET" or time_in_force != "DAY":
+                raise ValueError("order_amount requires MARKET without a time_in_force override")
+        else:
+            payload["timeInForce"] = time_in_force
+        if (quantity is None) == (order_amount is None):
+            raise ValueError("specify exactly one of quantity and order_amount")
+        _check_price(order_type, price)
         if client_order_id is not None:
             payload["clientOrderId"] = client_order_id
-        result = self._request("POST", "/api/v1/orders", group="ORDER", account=True,
-                               json=payload, send_within=send_within)
+        result = self._post_order("/api/v1/orders", payload, group="ORDER", send_within=send_within)
         return OrderResponse.model_validate(result)
 
     def modify_order(self, order_id: str, *, order_type: str, price: _OrderValue | None = None,
                      quantity: _OrderValue | None = None, confirm_high_value_order: bool = False) -> dict:
+        path = f"/api/v1/orders/{_path_seg(order_id)}/modify"
         payload: dict = {"orderType": order_type, "confirmHighValueOrder": confirm_high_value_order}
         if price is not None:
             payload["price"] = _order_value(price)
         if quantity is not None:
             payload["quantity"] = _order_value(quantity)
-        return self._request("POST", f"/api/v1/orders/{_path_seg(order_id)}/modify", group="ORDER", account=True, json=payload)
+        _check_price(order_type, price)
+        return self._post_order(path, payload, group="ORDER")
 
     def cancel_order(self, order_id: str) -> dict:
-        return self._request("POST", f"/api/v1/orders/{_path_seg(order_id)}/cancel", group="ORDER", account=True, json={})
+        return self._post_order(f"/api/v1/orders/{_path_seg(order_id)}/cancel", {}, group="ORDER")
 
     # --- conditional orders ---
     # first/second use the wire shape {"orderSide", "triggerPrice", "orderPrice"?} with string prices.
@@ -505,8 +539,8 @@ class TossInvestClient:
         payload["symbol"] = symbol
         if client_order_id is not None:
             payload["clientOrderId"] = client_order_id
-        return self._request("POST", "/api/v1/conditional-orders", group="CONDITIONAL_ORDER",
-                             account=True, json=payload, send_within=send_within)
+        return self._post_order("/api/v1/conditional-orders", payload, group="CONDITIONAL_ORDER",
+                                send_within=send_within)
 
     def modify_conditional_order(self, conditional_order_id: str, *, type: str, quantity: _OrderValue,
                                  order_type: str, expire_date: str, first: dict,
@@ -515,8 +549,8 @@ class TossInvestClient:
         """Replace the whole order. The API cancels and re-creates it: the returned id is new."""
         payload = self._conditional_payload(type, quantity, order_type, expire_date, first, second,
                                             confirm_high_value_order)
-        return self._request("POST", f"/api/v1/conditional-orders/{_path_seg(conditional_order_id)}/modify",
-                             group="CONDITIONAL_ORDER", account=True, json=payload)
+        path = f"/api/v1/conditional-orders/{_path_seg(conditional_order_id)}/modify"
+        return self._post_order(path, payload, group="CONDITIONAL_ORDER")
 
     def cancel_conditional_order(self, conditional_order_id: str) -> None:
         self._request("DELETE", f"/api/v1/conditional-orders/{_path_seg(conditional_order_id)}",

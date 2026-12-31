@@ -4,11 +4,11 @@
 
 # 토스증권 Open API 레퍼런스
 
-- **출처(canonical)**: `https://openapi.tossinvest.com/openapi-docs/latest/openapi.json` (OpenAPI **3.1.0**, `info.version` **1.2.19**)
+- **출처(canonical)**: `https://openapi.tossinvest.com/openapi-docs/latest/openapi.json` (OpenAPI **3.1.0**, `info.version` **1.2.32**)
 - **문서 허브**: https://developers.tossinvest.com/docs · AI/평문용 `https://developers.tossinvest.com/llms.txt` · 개요 `…/openapi-docs/overview.md`
 - **Base URL**: `https://openapi.tossinvest.com` (모든 경로 prefix)
-- **연동**: REST + **WebSocket**(실시간 체결·호가·본인 주문 이벤트, §4.10). WebSocket 스펙은 REST 와 별도 버전(AsyncAPI 3.0, `info.version` 1.2.2): `https://openapi.tossinvest.com/openapi-docs/latest/asyncapi.json`.
-- **검증 시점**: 2026-09-30(canonical 재확인, 1.1.1 → 1.2.19 갱신). ⚠ 한도·정책·엔드포인트는 사전 공지 없이 바뀔 수 있다.
+- **연동**: REST + **WebSocket**(실시간 체결·호가·본인 주문 이벤트, §4.10). WebSocket 스펙은 REST 와 별도 버전(AsyncAPI 3.0, `info.version` 1.2.3): `https://openapi.tossinvest.com/openapi-docs/latest/asyncapi.json`.
+- **검증 시점**은 2026-12-30이다. [REST 스펙](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json)에서 경로 목록, 주문 필드, 장 운영 시각을 대조했다. 다른 항목은 2026-09-30 스냅샷을 기준으로 한다.
 - **이 문서는 스냅샷이다 — 막히거나 의심되면 반드시 공식 문서를 본다**: 권위 순서는 ① openapi.json(canonical 스펙) → ② [developers.tossinvest.com/docs](https://developers.tossinvest.com/docs)(인터랙티브) → ③ 본 문서. 이 문서에 없는 필드·새 엔드포인트·세부 enum·정확한 한도 수치는 위 openapi.json 을 source of truth 로 삼아 재확인. (LLM/스크립트면 `…/openapi-docs/overview.md` + `…/api-reference/README.md` 가 평문이라 파싱 쉽다.)
 
 ## 0. 자격 / 키 발급 (시점 한정 정보)
@@ -95,7 +95,10 @@ curl 'https://openapi.tossinvest.com/api/v1/holdings' \
 | `MARKET_INFO` | 3/s | — | `GET /exchange-rate`, `/market-calendar/*` |
 | `MARKET_DATA` | **15/s** | — | `GET /orderbook`, `/prices`, `/trades`, `/price-limits` |
 | `MARKET_DATA_CHART` | **20/s** | — | `GET /candles` |
-| `RANKING` | 5/s | — | `GET /rankings` |
+| `RANKING` | 5/s | — | `GET /rankings`, `/rankings/investor-trading` |
+| `SECTOR` | 5/s | 없음 | 섹터 목록·상세·종목·ETF |
+| `SECTOR_RANKING` | 5/s | 없음 | `GET /sectors/rankings` |
+| `TRANSACTION` | 5/s | 없음 | `GET /transactions` |
 | `MARKET_INDICATOR` | 10/s | — | `GET /market-indicators/prices`, `…/{symbol}/investor-trading` |
 | `MARKET_INDICATOR_CHART` | 5/s | — | `GET /market-indicators/{symbol}/candles` |
 | `ORDER` | **10/s** | **10/s**(반토막 없음) | `POST /orders`, `…/modify`, `…/cancel` |
@@ -154,7 +157,7 @@ curl 'https://openapi.tossinvest.com/api/v1/holdings' \
 ### 4.4 시장 정보 (Market Info)
 - `GET /exchange-rate` — 환율 · **MARKET_INFO**. `baseCurrency`(req `KRW|USD`), `quoteCurrency`(req `KRW|USD`), `dateTime`(opt) → `ExchangeRateResponse` { baseCurrency, quoteCurrency, rate(매수환율), midRate(매매기준율), basisPoint, rateChangeType(`UP|EQUAL|DOWN`), validFrom, validUntil }. **1분 갱신, 참고용** — 실제 거래 환율과 다를 수 있음.
 - `GET /market-calendar/KR` — 국내 장운영 · **MARKET_INFO**. `date`(opt YYYY-MM-DD) → `KrMarketCalendarResponse` { today, previousBusinessDay, nextBusinessDay } 각 `KrMarketDay`{date, integrated?}. integrated(`IntegratedHour`) = preMarket?/regularMarket?/afterMarket? 세션(각 startTime/endTime/단일가구간). **KRX+NXT 통합 기준, 특수장 제외.**
-- `GET /market-calendar/US` — 해외 장운영 · **MARKET_INFO**. `date`(opt) → `UsMarketCalendarResponse` (today/prev/next). `UsMarketDay` = date + **4 세션** dayMarket?/preMarket?/regularMarket?/afterMarket?(각 startTime/endTime). 휴장이면 4 세션 모두 null. **모든 시간 KST 표기.**
+- `GET /market-calendar/US` — 해외 장운영 · **MARKET_INFO**. `date`(opt) → `UsMarketCalendarResponse` (today/prev/next). `UsMarketDay` = date + **4 세션** dayMarket?/preMarket?/regularMarket?/afterMarket?(각 startTime/endTime). 휴장이면 4 세션 모두 null. **모든 시간 KST 표기.** 두 시장 모두 세션 시작과 종료는 `2026-03-25T22:30:00+09:00`처럼 날짜와 시간대가 포함된 일시다. 미국 정규장은 다음 날 새벽에 끝나므로 조회 시각에 따라 `previousBusinessDay.regularMarket`이 진행 중일 수 있다.
 
 ### 4.5 계좌·자산
 - `GET /accounts` — 계좌 목록 · **ACCOUNT**(토큰만, 계좌헤더 불필요) → `Account[]` { accountNo, **accountSeq**(int, 헤더값), accountType(`BROKERAGE|OVERSEAS_DERIVATIVES|PENSION_SAVINGS|RESHORING_INVESTMENT`, 현재 노출은 BROKERAGE 뿐) }. 없으면 빈 배열.
@@ -316,4 +319,16 @@ curl 'https://openapi.tossinvest.com/api/v1/holdings' \
 
 ---
 
-> 📌 **이 레포에서의 구현 현황**: SDK(`pytossinvest`)는 §1~§5 의 인증·레이트리밋·decimal·에러·엔드포인트를 구현 완료(MIT). 조건주문 5종(§4.9)과 WebSocket(§4.10, `pytossinvest.stream`·`[ws]` extra)은 2026-09-30 래핑 — 나머지 조회 10종(`/stocks/all`, 수급 동향 5종, `/rankings`, `/market-indicators/*` 3종)도 같은 날 래핑 — **1.2.19 REST 전부 래핑**. MCP 는 `/stocks/all` 만 빼고 묶음 툴 4개로 노출. MCP 는 조건주문을 2026-09-30 부터 같은 안전모델(가드레일·확인 토큰·등록일 일일한도)로 노출하고, 스트림은 노출하지 않는다(요청/응답 툴 모델과 안 맞음). SDK 의 그룹별 기본 한도(`client.py`)·피크 반토막 대상(`ratelimit.py` `PEAK_GROUPS`)은 1.1.1 수치라 §3 최신값과 어긋난다(보수적 쪽이라 동작엔 무해). MCP 서버(`pytossinvest-mcp`)는 그 위에 안전모델(모드·가드레일·preview→confirm·멱등성)을 얹음(Apache-2.0). 설계·구현 상세는 `docs/superpowers/` 의 spec/plan, 운영 컨벤션은 루트 `AGENTS.md` 참고.
+## SDK 지원 범위
+
+REST 1.2.32의 메서드·경로 조합 43개 중 OAuth는 토큰 매니저가, 국내·미국 캘린더는 `get_market_calendar(country)` 하나가 처리한다. SDK 공개 REST 메서드 32개가 다루지 않는 조회는 아래 9개다.
+
+| 조회 | 경로 | 그룹 |
+|---|---|---|
+| 상하한가, 매수 유의사항 | `/price-limits`, `/stocks/{symbol}/warnings` | `MARKET_DATA`, `STOCK` |
+| 순매수·순매도 랭킹 | `/rankings/investor-trading` | `RANKING` |
+| 섹터 목록·상세·종목·ETF | `/sectors`, `/sectors/{sectorId}`, `/sectors/{sectorId}/stocks`, `/sectors/{sectorId}/etfs` | `SECTOR` |
+| 섹터 랭킹 | `/sectors/rankings` | `SECTOR_RANKING` |
+| 계좌 거래내역 | `/transactions` | `TRANSACTION` |
+
+헤더를 받기 전 SDK의 보수적인 초기 한도는 [SDK 위키](pytossinvest-sdk.md)를 참고한다. MCP는 전체 종목 덤프와 실시간 스트림을 노출하지 않는다.
